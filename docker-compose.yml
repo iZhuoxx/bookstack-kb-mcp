@@ -1,0 +1,47 @@
+# Knowledge service: index database + MCP server.
+# Production: point BOOKSTACK_URL at the company BookStack.
+# Local test: add the testbed file, see README.
+services:
+  kb-db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_DB: kb
+      POSTGRES_USER: kb
+      POSTGRES_PASSWORD: ${KB_DB_PASSWORD}
+    volumes:
+      - kb-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kb -d kb"]
+      interval: 5s
+      retries: 20
+    ports:
+      - "127.0.0.1:5433:5432"
+
+  kb-mcp:
+    build: .
+    depends_on:
+      kb-db:
+        condition: service_healthy
+    environment:
+      KB_DATABASE_URL: postgresql://kb:${KB_DB_PASSWORD}@kb-db:5432/kb
+      BOOKSTACK_URL: ${BOOKSTACK_URL:-http://bookstack}
+      BOOKSTACK_PUBLIC_URL: ${BOOKSTACK_PUBLIC_URL:-http://localhost:6875}
+      KB_KEYS_FILE: /config/keys.json
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-hash}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-384}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      RECONCILE_SECONDS: ${RECONCILE_SECONDS:-300}
+      KB_CONFIRM_MINUTES: ${KB_CONFIRM_MINUTES:-30}
+    volumes:
+      - ./config:/config:ro
+    ports:
+      - "8080:8080"
+
+volumes:
+  kb-db-data:

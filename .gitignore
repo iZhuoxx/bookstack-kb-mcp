@@ -1,0 +1,6 @@
+.env
+config/keys.json
+config/dev-mcp-keys.json
+config/.seed-admin-token.json
+certs/*.crt
+__pycache__/

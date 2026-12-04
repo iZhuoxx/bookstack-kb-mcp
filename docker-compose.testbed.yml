@@ -1,0 +1,54 @@
+# Local test setup: a BookStack instance plus a mock answer model.
+# Never used against the company server.
+services:
+  bookstack-db:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: ${BOOKSTACK_DB_ROOT_PASSWORD}
+      MARIADB_DATABASE: bookstack
+      MARIADB_USER: bookstack
+      MARIADB_PASSWORD: ${BOOKSTACK_DB_PASSWORD}
+    volumes:
+      - bookstack-db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      retries: 30
+
+  bookstack:
+    image: linuxserver/bookstack:latest
+    depends_on:
+      bookstack-db:
+        condition: service_healthy
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      APP_URL: http://localhost:6875
+      APP_KEY: ${BOOKSTACK_APP_KEY}
+      DB_HOST: bookstack-db
+      DB_PORT: "3306"
+      DB_USERNAME: bookstack
+      DB_PASSWORD: ${BOOKSTACK_DB_PASSWORD}
+      DB_DATABASE: bookstack
+      # the tests make more than BookStack's default 180 API calls a minute per account
+      API_REQUESTS_PER_MIN: "1000"
+    volumes:
+      # hosts without IPv6 need nginx to listen on IPv4 only
+      - ./testbed/ipv4-only.sh:/custom-cont-init.d/10-ipv4-only.sh:ro
+    ports:
+      - "6875:80"
+
+  mock-llm:
+    build: .
+    command: ["python", "/testbed/mock_llm.py"]
+    volumes:
+      - ./testbed:/testbed:ro
+
+  kb-mcp:
+    environment:
+      BOOKSTACK_URL: http://bookstack
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://mock-llm:9000/v1}
+      LLM_MODEL: ${LLM_MODEL:-mock}
+
+volumes:
+  bookstack-db-data:
