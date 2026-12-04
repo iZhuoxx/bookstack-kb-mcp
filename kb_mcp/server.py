@@ -55,6 +55,7 @@ class State:
                           self.embedder.dim if self.embedder else 1)
         self.indexer = Indexer(self.bs(settings.indexer), self.db, self.embedder)
         self._visible: dict[str, tuple[float, set[int]]] = {}
+        self.indexer.on_visibility_change = self._visible.clear
         self._locks: dict[str, asyncio.Lock] = {}
 
     def bs(self, cred: BookStackCredential) -> BookStack:
@@ -509,11 +510,16 @@ class AuthGate:
         await self.app(scope, receive, send)
 
 
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
+
+
 def build_app(settings: Settings):
     global STATE
     STATE = State(settings)
     inner = mcp.streamable_http_app(
         streamable_http_path="/mcp",
+        # upload_image takes up to 5 MB as base64 (about 6.7 MB of JSON); the SDK default is 4 MiB.
+        max_request_body_size=MAX_REQUEST_BYTES,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         host=settings.host,
     )

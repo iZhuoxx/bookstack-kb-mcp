@@ -21,6 +21,8 @@ class Indexer:
         self.bs, self.db, self.embedder = bs, db, embedder
         self.queue: asyncio.Queue = asyncio.Queue()
         self._names: dict[str, dict[int, str]] = {"book": {}, "chapter": {}, "book_slug": {}}
+        # called when who-can-see-what may have changed, so search drops its cached visible page ids
+        self.on_visibility_change = lambda: None
 
     async def _refresh_names(self) -> None:
         books = [b async for b in self.bs.paginate("books")]
@@ -114,11 +116,14 @@ class Indexer:
                 if event in PAGE_EVENTS and item.get("id"):
                     n = await self.index_page(int(item["id"]))
                     log.info("%s page %s -> %d chunks", event, item["id"], n)
+                    if event != "page_update":    # a new, restored or moved page: show it in search now
+                        self.on_visibility_change()
                 elif event in DELETE_EVENTS and item.get("id"):
                     await self.db.delete_pages([int(item["id"])])
                     log.info("%s page %s removed", event, item["id"])
                 elif event.startswith(("book_", "chapter_", "bookshelf_", "permissions_")):
                     await self.reconcile()
+                    self.on_visibility_change()
             except Exception:
                 log.exception("webhook event failed: %s", payload.get("event"))
             finally:

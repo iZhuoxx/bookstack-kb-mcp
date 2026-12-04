@@ -26,6 +26,7 @@ testbed/seed.py             往测试 BookStack 里放示例内容、账号、�
 tests/e2e_test.py           读工具端到端测试（41 项）
 tests/edit_test.py          编辑工具端到端测试（49 项，自己建测试页，结束时删掉）
 tests/writes_test.py        编辑计划的离线测试（13 项，不用 BookStack）
+tests/scenarios_test.py     每个写入工具的使用场景（82 项，自己建测试页，结束时删掉）
 ```
 
 ## MCP 工具
@@ -120,7 +121,18 @@ claude mcp add --transport http bookstack-kb https://kb.example.internal/mcp \
 python tests/e2e_test.py --expect-llm --webhook   # 41 passed
 python tests/edit_test.py                          # 49 passed
 python tests/writes_test.py                        # 13 passed
+python tests/scenarios_test.py                     # 82 passed
 ```
+
+使用场景（scenarios_test.py）82 项，按工具逐个过一遍：
+- edit_page：在块前后插入（同一块后插两段，顺序正确）；一段改成两段（第一段保留锚点）；改标题；一次调用里改列表、改一句、删一段（只弹一次框、只多一个版本）；callout 换成新 HTML（script 和 onclick 被去掉，class 保留）；合并单元格表格里改字（colspan 不丢）；复用页面自己的外部图片 `kb://ext/1` 和图库图片 `kb://img/N`；暂存图片插进已有页面（上传到这页的图库）；不存在的 ext/img、base64 内嵌图片被拒；原有标签保留、ai-edited 只加一次；确认框开着时同事改了页面，同意后返回 revision_conflict、同事的内容还在；关掉确认框算拒绝；删 6 块、同一块两个操作、空内容、缺内容、空 old、没有操作、原因太短、块号格式错、页面不存在都被拒，且都不弹框；原因很长时修订说明截到 180 字。
+- replace_page：调整结构（详情移到前面，保留 callout、合并表格、外部图片和各段锚点，新增一张照片）；不存在的保留块、同一块保留两次被拒；全部保留时确认框写“内容没有变化”；拒绝后不写、暂存图片也不上传；改动很长时确认框截短并注明，页面完整写入；Markdown 页面整页替换后还是 Markdown。
+- create_page：建在章节里（书和章节都对，确认框写“书 > 章节”）；用图库已有图片；建好马上能搜到、历史里有 create_page；拒绝后不建页；书和章节都给、都不给、书不存在、内容为空、外部图片都被拒；没有建页权限的账号被拒。
+- upload_image：PNG、JPEG、GIF、WebP、带 data: 前缀都能收；格式和类型不符、不是图片、超过 5 MB、SVG 被拒；接近 5 MB 的照片能传上去并写进页面；别人暂存的图片不能用；拒绝的编辑不上传图片，下次同意时同一引用还能用。
+- undo_change：撤销加图删段的修改、撤销整页替换，内容一字不差，标签保留，重新索引后删掉的那段又能搜到；client_approval 的 key 能撤销自己的修改；页面在 BookStack 里被删后撤销返回 page_not_found；失败的写入不能撤销。
+- kb_page_history：limit、新的在前、撤销记录带撤销版本号、修订历史链接、limit 0 被拒、没有 AI 修改的页面、不存在的页面。
+
+这轮测试发现并修好两个问题：一是 MCP SDK 默认只收 4 MiB 的请求，5 MB 图片转成 base64 后超过这个数，会直接被拒（413），现在上限调到 8 MiB；二是有人在 BookStack 里新建、恢复、移动页面或改权限后，搜索要等可见页面缓存过期（最多 60 秒）才看到，现在收到 webhook 就清掉缓存。
 
 编辑工具（edit_test.py）覆盖：同意后保存（版本号 +1、锚点不变、马上能搜到新内容）、拒绝（页面不变）、版本过期、找不到原文、原文出现多次、外部图片、不存在的块、删太多、只读块、html 块收到 Markdown，这些都在弹框之前就拦下；整页替换保留块和锚点；撤销、重复撤销、后来又被改过的撤销冲突、别人不能撤销你的修改、新建页不能撤销；不支持确认框的客户端被拒、client_approval 的 key 直接写；没有编辑权限的账号返回 not_permitted 并记为 failed；新协议 2026-07-28 的确认和拒绝；Markdown 编辑器页面改完还是 Markdown，撤销后原文一字不差；BookStack 修订说明里有 `[AI] 原因 · 员工`；每次写入都有一行 JSON 日志。另外单独测过超时：把 KB_CONFIRM_MINUTES 设成 0.05，3 秒后返回 declined（timeout），页面不变。
 
@@ -137,7 +149,7 @@ python tests/writes_test.py                        # 13 passed
 ## 已知限制
 
 - `hash` 向量只是离线测试用的字符哈希，没有语义能力。正式使用要配真正的 embedding 模型；测试环境连不到外部模型 API，所以回答模型用的是模拟服务。
-- 可见页面列表按账号缓存 60 秒，权限变更最多晚 60 秒生效；页面多到上万时要换成方案里的“索引存可见角色”做预过滤。
+- 可见页面列表按账号缓存 60 秒；收到页面新建、恢复、移动或权限变更的 webhook 会马上清掉缓存，webhook 没送到时最多晚 60 秒生效；页面多到上万时要换成方案里的“索引存可见角色”做预过滤。
 - Markdown 编辑器页面：改一块时整页 Markdown 会按块重新生成，没改的块写法可能被规范化（比如列表符号），内容和显示不变。
 - 确认框超时只在旧协议上由服务器控制；新协议（2026-07-28）的等待时间由客户端决定。
 - 账号没有编辑权限时，要到用户同意之后写入那一步才知道（BookStack API 不能提前查权限），会返回 not_permitted。
