@@ -154,4 +154,3 @@ Read tools (e2e_test.py, 41 checks):
 - Whether an account may edit is only known at the write step after the person agrees (the BookStack API can't check permissions in advance); the tool then returns not_permitted.
 - Creating a page with images makes two revisions (create the page, then upload the images and fill in their addresses).
 - upload_image keeps staged images in the server's memory for one hour; a multi-replica deployment needs shared storage.
-- Text shown to people (the confirmation, tool results, revision summaries and page history) is in Chinese.

@@ -194,7 +194,7 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
           d.get("status") == "saved" and texts[i - 1] == "Inserted before the intro."
           and texts[i + 1:i + 3] == ["Inserted after the intro.", "Second insert after the intro."],
           json.dumps(texts[:8]))
-    check("insert: box says where each new block goes", "[在 " in asker.messages[-1] and "前面新增]" in asker.messages[-1],
+    check("insert: box says where each new block goes", "[new, before " in asker.messages[-1] and "[new, after " in asker.messages[-1],
           asker.messages[-1][:300])
 
     # replace an md block with several paragraphs: first keeps the anchor
@@ -387,7 +387,7 @@ async def replace_page_cases(a: Agent, asker: Asker, pages: Pages):
     check("same block kept twice -> bad_op", err(r, text, "bad_op"), text)
     r, d, text = await a.call("replace_page", page_id=pid, base_revision=q_rev, reason="No change", content=keep_all)
     check("replace_page with every block kept: box says nothing changed",
-          d.get("status") == "saved" and "(内容没有变化)" in asker.messages[-1], asker.messages[-1][-200:])
+          d.get("status") == "saved" and "(no change to the content)" in asker.messages[-1], asker.messages[-1][-200:])
     q_rev = bs_page(pid)["revision_count"]
 
     # decline: nothing written and the staged image is not stored
@@ -404,7 +404,7 @@ async def replace_page_cases(a: Agent, asker: Asker, pages: Pages):
     big = keep_all + "\n\n" + "\n\n".join(f"Added line {i}. {LONG}" for i in range(60))
     r, d, text = await a.call("replace_page", page_id=pid, base_revision=q_rev, reason="Long addition", content=big)
     check("very long change: box is shortened with a note, save still complete",
-          d.get("status") == "saved" and "改动太长" in asker.messages[-1] and len(asker.messages[-1]) < 7000
+          d.get("status") == "saved" and "change too long" in asker.messages[-1] and len(asker.messages[-1]) < 7000
           and "Added line 59." in bs_page(pid)["raw_html"], str(len(asker.messages[-1])))
 
     # Markdown page: replace keeps it a Markdown page
@@ -551,7 +551,7 @@ async def undo_and_history_cases(a: Agent, asker: Asker, pages: Pages, mcp_url: 
           json.dumps(s)[:200])
     try:
         check("undo summary names the change and person",
-              summaries(pid)[-1].startswith(f"[AI] 撤销 #{d.get('change_id')} · {EMPLOYEE}"), summaries(pid)[-1])
+              summaries(pid)[-1].startswith(f"[AI] Undo #{d.get('change_id')} · {EMPLOYEE}"), summaries(pid)[-1])
     except FileNotFoundError:
         pass
 
@@ -590,7 +590,7 @@ async def undo_and_history_cases(a: Agent, asker: Asker, pages: Pages, mcp_url: 
     check("kb_page_history limit 0 -> refused", bool(r.is_error), text)
     fresh = pages.make("no history")
     _, h, text = await a.call("kb_page_history", page_id=fresh)
-    check("page with no AI changes: empty list and a plain note", h.get("changes") == [] and "还没有 AI 改过" in text, text)
+    check("page with no AI changes: empty list and a plain note", h.get("changes") == [] and "No AI changes to this page yet" in text, text)
     r, _, text = await a.call("kb_page_history", page_id=999999)
     check("kb_page_history on an unknown page -> page_not_found", err(r, text, "page_not_found"), text)
 

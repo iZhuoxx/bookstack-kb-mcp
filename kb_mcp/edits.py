@@ -124,13 +124,13 @@ def answer_of(outcome) -> Answer:
 def declined(tool: str, w: Who, page_id: int | None, a: Answer) -> CallToolResult:
     write_log({"tool": tool, "status": "declined", "answer": a.action, "employee": w.employee,
                "key": w.cred.name, "client": w.client, "page_id": page_id})
-    why = {"timeout": "等太久没有回答", "cancel": "确认框被关掉了"}.get(a.action, "没有同意")
-    return result(f"没有写入：{why}，页面没有改动。", {"status": "declined", "answer": a.action,
+    why = {"timeout": "no answer in time", "cancel": "the confirmation was closed"}.get(a.action, "not accepted")
+    return result(f"Nothing written: {why}. The page is unchanged.", {"status": "declined", "answer": a.action,
                                                  "page_id": page_id})
 
 
 def _header(title: str, w: Who, reason: str, lines: list[str]) -> str:
-    return "\n".join([title, *lines, f"原因：{reason}", f"提出人：{w.employee}", ""])
+    return "\n".join([title, *lines, f"Reason: {reason}", f"Requested by: {w.employee}", ""])
 
 
 # ---- shared helpers -----------------------------------------------------------------
@@ -247,8 +247,8 @@ async def _save(tool: str, w: Who, bs: BookStack, page: dict, meta: dict, plan: 
     indexed = await _reindex(pid)
     data = {"status": "saved", "change_id": cid, "page_id": pid, "revision": row["after_revision"],
             "url": meta["url"], "link": meta["link"], "stats": plan.stats, "indexed": indexed}
-    text = (f"已保存「{page['name']}」，现在是第 {row['after_revision']} 版。改动编号 #{cid}，"
-            f"要撤销就调用 undo_change(change_id={cid})。\n{meta['url']}")
+    text = (f"Saved \"{page['name']}\", now revision {row['after_revision']}. Change #{cid}; "
+            f"to undo it, call undo_change(change_id={cid}).\n{meta['url']}")
     return result(text, data)
 
 
@@ -297,9 +297,9 @@ async def confirm_edit(page_id: int, base_revision: int, reason: str, ops: list[
     except (writes.EditError, BookStackError) as e:
         raise edit_error(e)
     _version_check(page, base_revision)
-    msg = _header(f"确认修改知识库页面「{page['name']}」？", w, reason,
-                  [f"链接：{meta['url']}", f"当前版本：{page.get('revision_count')}"]) + "\n" + plan.diff + \
-        "\n\n同意后写入 BookStack，修订历史里能看到，也能撤销。"
+    msg = _header(f"Change knowledge base page \"{page['name']}\"?", w, reason,
+                  [f"Link: {meta['url']}", f"Current revision: {page.get('revision_count')}"]) + "\n" + plan.diff + \
+        "\n\nIf you accept, this is written to BookStack, shows in the revision history, and can be undone."
     return await ask(ctx, w.cred, msg)
 
 
@@ -347,9 +347,9 @@ async def confirm_replace(page_id: int, base_revision: int, reason: str, content
     except (writes.EditError, BookStackError) as e:
         raise edit_error(e)
     _version_check(page, base_revision)
-    msg = _header(f"确认重写知识库页面「{page['name']}」的全部内容？", w, reason,
-                  [f"链接：{meta['url']}", f"当前版本：{page.get('revision_count')}"]) + "\n" + plan.diff + \
-        "\n\n同意后写入 BookStack，修订历史里能看到，也能撤销。"
+    msg = _header(f"Rewrite the whole knowledge base page \"{page['name']}\"?", w, reason,
+                  [f"Link: {meta['url']}", f"Current revision: {page.get('revision_count')}"]) + "\n" + plan.diff + \
+        "\n\nIf you accept, this is written to BookStack, shows in the revision history, and can be undone."
     return await ask(ctx, w.cred, msg)
 
 
@@ -423,11 +423,11 @@ async def confirm_create(name: str, markdown: str, reason: str, ctx: Context,
                          tags: list[Tag] | None = None):
     w = who(ctx)
     _, where, _, preview, _ = await _plan_create(w, book_id, chapter_id, markdown)
-    lines = [f"位置：{where}"]
+    lines = [f"Location: {where}"]
     if tags:
-        lines.append("标签：" + ", ".join(f"{t.name}={t.value}" if t.value else t.name for t in tags))
-    msg = _header(f"确认在知识库新建页面「{name}」？", w, reason, lines) + "\n" + writes._cap(preview) + \
-        "\n\n同意后在 BookStack 建这一页。新建的页不能用 undo_change 撤销，要删请在 BookStack 里删。"
+        lines.append("Tags: " + ", ".join(f"{t.name}={t.value}" if t.value else t.name for t in tags))
+    msg = _header(f"Create knowledge base page \"{name}\"?", w, reason, lines) + "\n" + writes._cap(preview) + \
+        "\n\nIf you accept, this page is created in BookStack. A new page can't be undone with undo_change; delete it in BookStack instead."
     return await ask(ctx, w.cred, msg)
 
 
@@ -463,7 +463,7 @@ async def create_page(
             urls = await _push_uploads(bs, page["id"], uploads, w)
             page = await bs.put(f"pages/{page['id']}", {
                 "html": writes.fill_uploads(html, urls),
-                "changelog": changelog(f"[AI] {reason}：加入图片 · {w.employee}")})
+                "changelog": changelog(f"[AI] {reason}: add images · {w.employee}")})
     except (BookStackError, ToolError) as e:
         err = e if isinstance(e, ToolError) else edit_error(e)
         row.update(status="failed", error=str(err))
@@ -479,7 +479,7 @@ async def create_page(
     indexed = await _reindex(page["id"])
     book = await _entity(bs, "book", page["book_id"])
     url = bs.page_url(dict(page, book_slug=book["slug"])) if book.get("slug") else bs.page_link(page["id"])
-    return result(f"已新建「{name}」（第 {page['id']} 页），位置：{where}。\n{url}",
+    return result(f"Created \"{name}\" (page {page['id']}) in {where}.\n{url}",
                   {"status": "saved", "change_id": cid, "page_id": page["id"], "revision": row["after_revision"],
                    "url": url, "link": bs.page_link(page["id"]), "indexed": indexed})
 
@@ -550,7 +550,7 @@ async def undo_change(change_id: int, ctx: Context) -> CallToolResult:
                         f"in BookStack's revision history: {await revisions_url(bs, page)}")
     field = "markdown" if row["editor"] == "markdown" else "html"
     body = {field: row["before_content"] or "",
-            "changelog": changelog(f"[AI] 撤销 #{change_id} · {w.employee}")}
+            "changelog": changelog(f"[AI] Undo #{change_id} · {w.employee}")}
     try:
         saved = await bs.put(f"pages/{row['page_id']}", body)
     except BookStackError as e:
@@ -560,7 +560,7 @@ async def undo_change(change_id: int, ctx: Context) -> CallToolResult:
                "key_name": w.cred.name, "client": w.client, "page_id": row["page_id"],
                "after_revision": saved.get("revision_count")})
     indexed = await _reindex(row["page_id"])
-    return result(f"已撤销 #{change_id}：「{page['name']}」恢复到改之前的内容（第 {saved.get('revision_count')} 版）。",
+    return result(f"Undid #{change_id}: \"{page['name']}\" is back to its content before the change (revision {saved.get('revision_count')}).",
                   {"status": "undone", "change_id": change_id, "page_id": row["page_id"],
                    "revision": saved.get("revision_count"), "indexed": indexed})
 
@@ -583,10 +583,10 @@ async def kb_page_history(page_id: int, ctx: Context,
                 "employee": r["employee"], "client": r["client"], "tool": r["tool"], "reason": r["reason"],
                 "status": r["status"], "confirmed_by": r["confirmed_by"],
                 "revision": r["after_revision"], "undo_revision": r["undo_revision"]} for r in rows]
-    lines = [f"「{page['name']}」现在是第 {page.get('revision_count')} 版。完整修订历史：{history}"]
+    lines = [f"\"{page['name']}\" is at revision {page.get('revision_count')}. Full revision history: {history}"]
     lines += [f"#{c['change_id']} {c['at']} {c['employee']} {c['tool']} {c['status']}"
-              + (f" → 第 {c['revision']} 版" if c["revision"] else "") + f"：{c['reason']}" for c in changes]
+              + (f" -> revision {c['revision']}" if c["revision"] else "") + f": {c['reason']}" for c in changes]
     if not changes:
-        lines.append("还没有 AI 改过这一页。")
+        lines.append("No AI changes to this page yet.")
     return result("\n".join(lines), {"page_id": page_id, "revision": page.get("revision_count"),
                                      "revisions_url": history, "changes": changes})

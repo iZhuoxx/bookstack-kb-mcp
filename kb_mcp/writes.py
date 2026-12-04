@@ -253,7 +253,7 @@ def _side(prefix: str, text: str) -> list[str]:
         out.append(f"{prefix}{ln}")
         size += len(ln)
     if len(lines) > DIFF_SIDE_LINES:
-        out.append(f"{prefix}… (还有 {len(lines) - DIFF_SIDE_LINES} 行)")
+        out.append(f"{prefix}… ({len(lines) - DIFF_SIDE_LINES} more lines)")
     return out
 
 
@@ -276,14 +276,14 @@ def _block_diff(old: str, new: str) -> list[str]:
         out += _side("- ", "\n".join(a[i1:i2])) if i2 > i1 else []
         out += _side("+ ", "\n".join(b[j1:j2])) if j2 > j1 else []
     if len(out) > 2 * DIFF_SIDE_LINES:
-        out = out[:2 * DIFF_SIDE_LINES] + ["  … (还有更多改动)"]
+        out = out[:2 * DIFF_SIDE_LINES] + ["  … (more changes)"]
     return out
 
 
 def _cap(text: str) -> str:
     if len(text) <= DIFF_TOTAL_CHARS:
         return text
-    return text[:DIFF_TOTAL_CHARS].rsplit("\n", 1)[0] + "\n… (改动太长，只显示前面部分)"
+    return text[:DIFF_TOTAL_CHARS].rsplit("\n", 1)[0] + "\n… (change too long, showing the first part only)"
 
 
 def _finish(page: dict, segs: list[Segment], diff: str, stats: dict, images: Images,
@@ -339,8 +339,8 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
             els = await render_md(op.content, images)
             new = [Segment(h, md=op.content if j == 0 else "", new=True) for j, h in enumerate(els)]
             (after if op.position == "after" else before).setdefault(id(seg), []).extend(new)
-            where = "后面" if op.position == "after" else "前面"
-            diff += [f"[在 {op.block} {where}新增]", *_side("+ ", op.content), ""]
+            where = "after" if op.position == "after" else "before"
+            diff += [f"[new, {where} {op.block}]", *_side("+ ", op.content), ""]
             stats["added"] += len(els)
             continue
         if op.block in touched:
@@ -354,7 +354,7 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
             if deletes > MAX_DELETES:
                 raise EditError("too_many_deletes", f"at most {MAX_DELETES} deletes per call")
             replaced[id(seg)] = []
-            diff += [f"[删除 {label}]", *_side("- ", b.content), ""]
+            diff += [f"[delete {label}]", *_side("- ", b.content), ""]
             stats["removed"] += 1
             continue
         if op.op == "str_replace":
@@ -391,7 +391,7 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
         if md_src is None:   # html block: keep its HTML as the Markdown-page source too
             for s in replaced[id(seg)]:
                 s.md = _strip_ids(s.html)
-        diff += [f"[修改 {label}]", *_block_diff(b.content, content), ""]
+        diff += [f"[change {label}]", *_block_diff(b.content, content), ""]
         stats["changed"] += 1
 
     out: list[Segment] = []
@@ -472,7 +472,7 @@ async def plan_replace(page: dict, blocks: list[Block], content: str, images: Im
     stats = {"kept": len(kept), "blocks_before": len(blocks),
              "blocks_after": len([s for s in out if s.pos is not None or s.new]),
              "anchors_lost": len(old_ids - new_ids)}
-    return _finish(page, out, "\n".join(diff).strip() or "(内容没有变化)", stats, images, before_text)
+    return _finish(page, out, "\n".join(diff).strip() or "(no change to the content)", stats, images, before_text)
 
 
 # ---- create_page --------------------------------------------------------------------

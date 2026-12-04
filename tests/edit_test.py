@@ -172,7 +172,7 @@ async def run(mcp_url: str, created: list[int]):
         check("confirmation box shows the block diff",
               "- 2. Run the cleaning cycle twice." in msg and "+ 2. Run the cleaning cycle three times." in msg
               and "  1. Empty the drip tray." in msg
-              and "原因：Run it three times now" in msg and f"提出人：{EMPLOYEE}" in msg, msg[:500])
+              and "Reason: Run it three times now" in msg and f"Requested by: {EMPLOYEE}" in msg, msg[:500])
         edit1 = d.get("change_id")
         _, page2, _ = await admin.call("read_page", page_id=pid)
         steps2 = block(page2, "1. Empty")
@@ -370,7 +370,7 @@ async def run(mcp_url: str, created: list[int]):
                               f'"select summary from page_revisions where page_id={pid} order by id"'],
                              capture_output=True, text=True, timeout=20).stdout
         check("BookStack revision summary says AI, reason and person",
-              f"[AI] Run it three times now · {EMPLOYEE}" in out and "[AI] 撤销 #" in out, out[-400:])
+              f"[AI] Run it three times now · {EMPLOYEE}" in out and "[AI] Undo #" in out, out[-400:])
         logs = subprocess.run(["docker", "logs", "kb-mcp-kb-mcp-1"], capture_output=True, text=True, timeout=20)
         lines = [json.loads(x) for x in (logs.stdout + logs.stderr).splitlines() if x.startswith('{"ts"')]
         kinds = {(x["tool"], x["status"]) for x in lines if x.get("kind") == "kb_write"}
