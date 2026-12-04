@@ -1,4 +1,4 @@
-"""Plan page edits from block operations (design section 3.3 / 3.4).
+"""Plan page edits from block operations (edit_page) and whole-page rewrites (replace_page).
 
 Nothing here talks to BookStack: the server loads the page, calls a planner,
 shows `Plan.diff` to the person, and writes `Plan.html` or `Plan.markdown`

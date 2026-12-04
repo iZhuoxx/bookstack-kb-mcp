@@ -1,4 +1,4 @@
-"""Model-agnostic citations (design section 5):
+"""Model-agnostic citations:
 the server hands out `src` handles, any model writes
 <cite src="..." q="exact quote">claim</cite>, the server verifies the quote
 against the live page and turns it into a citation object."""

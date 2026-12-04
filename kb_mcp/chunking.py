@@ -1,4 +1,4 @@
-"""Group page blocks into retrieval chunks (design section 4).
+"""Group page blocks into retrieval chunks.
 
 Consecutive blocks under the same heading are merged up to `max_chars`;
 tables and code blocks stand alone. Every chunk keeps its blocks, so a

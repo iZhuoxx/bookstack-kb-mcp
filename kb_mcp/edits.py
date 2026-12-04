@@ -1,4 +1,4 @@
-"""V2 edit tools (design section 3): edit_page, replace_page, create_page,
+"""Edit tools: edit_page, replace_page, create_page,
 upload_image, undo_change, kb_page_history.
 
 An edit tool checks the change, shows the person a diff and waits for their

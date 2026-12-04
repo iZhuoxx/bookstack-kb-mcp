@@ -1,7 +1,7 @@
 """BookStack knowledge MCP server (Streamable HTTP).
 
-Read tools (V1): kb_search, kb_browse, read_page, view_image, kb_answer,
-kb_cite, plus the prompt `citation_protocol`. Edit tools (V2) live in
+Read tools: kb_search, kb_browse, read_page, view_image, kb_answer,
+kb_cite, plus the prompt `citation_protocol`. Edit tools live in
 edits.py: edit_page, replace_page, create_page, upload_image, undo_change,
 kb_page_history.
 

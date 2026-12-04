@@ -1,4 +1,4 @@
-"""Turn a BookStack page into typed, anchored blocks (design section 7A.2).
+"""Turn a BookStack page into typed, anchored blocks.
 
 Every top-level element of BookStack page HTML carries a `bkmrk-` id. Each
 becomes one block with a stable `src` handle (p{page}#{anchor}) and a type:

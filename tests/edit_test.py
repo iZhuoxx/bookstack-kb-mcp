@@ -1,4 +1,4 @@
-"""End-to-end test of the V2 edit tools against the local BookStack testbed.
+"""End-to-end test of the edit tools against the local BookStack testbed.
 
     python tests/edit_test.py [--mcp http://localhost:8080/mcp]
 
