@@ -69,8 +69,8 @@ def summaries(pid: int) -> list[str]:
     return [x for x in out.splitlines() if x.strip()]
 
 
-LONG = ("This paragraph is here so the page has enough text that ordinary edits never trip the shrink "
-        "guard, and so that search has something real to index for the scenario tests. ")
+LONG = ("This paragraph is here so the page reads like a real one, "
+        "and so that search has something real to index for the scenario tests. ")
 
 
 def fixture_html(n_paras: int = 8) -> str:
@@ -388,6 +388,31 @@ async def media_cases(a: Agent, asker: Asker, pages: Pages):
     raw = bs_page(pid)["raw_html"]
     check("media replace: handler dropped, new Vimeo video saved",
           d.get("status") == "saved" and "vimeo.com/video/333" in raw and "steal" not in raw, text)
+    # insert a new video
+    first = by(p, starts("Training videos"))
+    r, d, text = await edit(a, pid, [{"op": "insert", "block": first["id"], "content":
+                                      "Start with the overview:\n\n"
+                                      '<iframe src="https://www.youtube-nocookie.com/embed/cccc3333" '
+                                      'width="560" height="315" onclick="x()"></iframe>'}])
+    raw = bs_page(pid)["raw_html"]
+    p3 = await read(a, pid)
+    new_vid = [b for b in p3["blocks"] if b["type"] == "media" and "cccc3333" in b["content"]]
+    check("insert a new YouTube embed: saved, handler dropped, reads back as an editable media block",
+          d.get("status") == "saved" and "youtube-nocookie.com/embed/cccc3333" in raw and "onclick" not in raw
+          and len(new_vid) == 1 and new_vid[0]["editable"] and "Start with the overview" in raw, text)
+    check("insert box shows the new embed", "+ <iframe" in asker.messages[-1]
+          and "cccc3333" in asker.messages[-1], asker.messages[-1][:400])
+    n0 = len(asker.messages)
+    r, _, text = await edit(a, pid, [{"op": "insert", "block": first["id"],
+                                      "content": '<iframe src="https://evil.example.net/x"></iframe>'}])
+    check("insert an embed from a host not on the list -> embed_not_allowed", err(r, text, "embed_not_allowed"), text)
+    r, _, text = await edit(a, pid, [{"op": "insert", "block": first["id"], "content":
+                                      'Look <iframe src="https://www.youtube.com/embed/x"></iframe> here.'}])
+    check("embed inside a sentence -> format_mismatch", err(r, text, "format_mismatch"), text)
+    check("refused inserts never ask the person", len(asker.messages) == n0)
+
+    p4 = await read(a, pid)
+    vm = next(b for b in p4["blocks"] if b["type"] == "media" and "vimeo.com" in b["content"])
     r, d, text = await edit(a, pid, [{"op": "delete", "block": vm["id"]}])
     raw = bs_page(pid)["raw_html"]
     check("media block deleted", d.get("status") == "saved" and "vimeo.com" not in raw, text)
@@ -595,7 +620,7 @@ async def undo_and_history_cases(a: Agent, asker: Asker, pages: Pages, mcp_url: 
     check("undo an edit that added a photo and deleted a paragraph: content back",
           u.get("status") == "undone" and now["raw_html"] == original, text)
     check("undo keeps page tags", ("system", "SCADA") in [(t["name"], t["value"]) for t in now["tags"]])
-    _, s, _ = await a.call("kb_search", query=marker, top_k=5)
+    _, s, _ = await a.call("kb_search", query="Quokka lubrication checklist", top_k=5)
     check("undo re-indexes the page: the deleted paragraph is found again", u.get("indexed") is True
           and any(x["page_id"] == pid and "Quokka" in json.dumps(x) for x in s.get("results", [])),
           json.dumps(s)[:200])

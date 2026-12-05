@@ -212,8 +212,6 @@ async def run(mcp_url: str, created: list[int]):
         r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
                                       ops=[{"op": "delete", "block": "b99"}])
         check("unknown block id -> block_not_found", r.is_error and "block_not_found" in text, text)
-        r, _, text = await admin.call("replace_page", page_id=pid, base_revision=rev, content="Short.")
-        check("replace_page that removes most text -> shrink_guard", r.is_error and "shrink_guard" in text, text)
 
         _, p7, _ = await admin.call("read_page", page_id=7)
         inc = next(b for b in p7["blocks"] if b["type"] == "include")
@@ -230,6 +228,11 @@ async def run(mcp_url: str, created: list[int]):
                                       ops=[{"op": "replace", "block": callout["id"], "content": "Plain words"}])
         check("Markdown sent to an html block -> format_mismatch", r.is_error and "format_mismatch" in text, text)
         check("none of these asked the person", len(asker.messages) == n0, str(len(asker.messages) - n0))
+        asker.answer = "decline"
+        r, d, text = await admin.call("replace_page", page_id=pid, base_revision=rev, content="Short.")
+        asker.answer = "accept"
+        check("replace_page that removes most text -> asked, not refused (declined here)",
+              not r.is_error and d.get("status") == "declined" and "+ Short." in asker.messages[-1], text)
 
         # ---- replace_page with keep markers
         _, page, _ = await admin.call("read_page", page_id=pid)

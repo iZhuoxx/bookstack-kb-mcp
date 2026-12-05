@@ -162,7 +162,8 @@ async def _images(bs: BookStack, meta: dict, resolver, page_html: str, w: Who) -
             return await bs.get(f"image-gallery/{image_id}")
         except BookStackError:
             return None
-    return writes.Images(meta["gallery"], resolver, lookup, set(_uploads(w)), page_html)
+    return writes.Images(meta["gallery"], resolver, lookup, set(_uploads(w)), page_html,
+                         st().s.embed_sources, bs.public_url)
 
 
 async def _push_uploads(bs: BookStack, page_id: int, keys: list[str], w: Who) -> dict[str, str]:
@@ -282,7 +283,7 @@ async def _plan_edit(w: Who, page_id: int, ops: list[EditOp]):
     bs = st().bs(w.cred)
     page, meta, blocks, resolver = await _load(bs, page_id)
     images = await _images(bs, meta, resolver, page.get("raw_html", ""), w)
-    plan = await writes.plan_edit(page, blocks, _ops(ops), images, st().s.embed_sources, bs.public_url)
+    plan = await writes.plan_edit(page, blocks, _ops(ops), images)
     return bs, page, meta, plan
 
 
@@ -301,7 +302,8 @@ async def confirm_edit(page_id: int, base_revision: int, ops: list[EditOp], ctx:
     "base_revision. ops refer to block ids (b1, b2...) of that revision: replace, insert (after/before), "
     "delete or str_replace (exact, unique text inside one block). md and heading blocks "
     "take Markdown; html blocks take HTML; media blocks take one <iframe>, <video> or <audio> element whose "
-    "source is on the server's allowed list (ALLOWED_IFRAME_SOURCES, as in BookStack). Read-only blocks "
+    "source is on the server's allowed list (ALLOWED_IFRAME_SOURCES, as in BookStack). To add a video or "
+    "iframe, insert that element alone on its own line (same allowed list). Read-only blocks "
     "(drawio, include) cannot be changed. "
     "The person is shown the change and must agree in their chat app before anything is written; if they "
     "decline, status is declined and nothing changed. Returns change_id for undo_change."))
@@ -346,9 +348,9 @@ async def confirm_replace(page_id: int, base_revision: int, content: str, ctx: C
 @mcp.tool(description=(
     "Rewrite a whole page (for restructuring; prefer edit_page for local changes). content is the full new "
     "page in Markdown. Keep a block unchanged, including every read-only block, with a line "
-    "<!-- kb:keep bN --> where it should go; a media block left out is deleted (change one with edit_page). Pass the revision you read as base_revision. The person must "
-    "agree in their chat app before anything is written. A change that removes more than half of the page "
-    "text is refused (shrink_guard)."))
+    "<!-- kb:keep bN --> where it should go; a media block left out is deleted (change one with edit_page). A new <iframe>, <video> or <audio> "
+    "element alone on its own line becomes a media block if its source is on the allowed list. Pass the revision you read as base_revision. The person must "
+    "agree in their chat app before anything is written."))
 async def replace_page(
     page_id: int,
     base_revision: int,
@@ -387,7 +389,7 @@ async def _plan_create(w: Who, book_id: int | None, chapter_id: int | None, mark
             book = await bs.book(book_id)
             where = book["name"]
         images = writes.Images([], page_blocks({"id": 0, "raw_html": ""})[1], _no_lookup(bs),
-                               set(_uploads(w)), "")
+                               set(_uploads(w)), "", st().s.embed_sources, bs.public_url)
         html, preview = await writes.plan_create(markdown, images)
     except BookStackError as e:
         if e.status in (403, 404):
@@ -420,7 +422,8 @@ async def confirm_create(name: str, markdown: str, ctx: Context,
 
 @mcp.tool(description=(
     "Create a new page in a book (book_id) or chapter (chapter_id) from Markdown. Search first so you do not "
-    "duplicate an existing page. The person must agree in their chat app before the page is created. "
+    "duplicate an existing page. A video or iframe goes in as an <iframe>, <video> or "
+    "<audio> element alone on its own line, with a source on the allowed list. The person must agree in their chat app before the page is created. "
     "New pages cannot be undone with undo_change; they are deleted in BookStack."))
 async def create_page(
     name: Annotated[str, Field(min_length=1, max_length=255)],

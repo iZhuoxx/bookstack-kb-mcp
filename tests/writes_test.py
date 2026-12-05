@@ -26,16 +26,20 @@ PAGE = {"id": 1, "editor": "wysiwyg", "raw_html": (
     '<p class="callout info" id="bkmrk-c">Callout text stays HTML.</p>\n'
     '<p id="bkmrk-inc">{{@5#bkmrk-x}}</p>\n'
     '<ul id="bkmrk-l"><li>one</li><li>two</li><li>three</li></ul>\n'
-    '<p id="bkmrk-b">Beta paragraph, also long enough to keep the shrink guard quiet here when only one block goes.</p>\n')}
+    '<p id="bkmrk-b">Beta paragraph, long enough to read like a real paragraph on a real page.</p>\n')}
 
 
 async def nolookup(_):
     return None
 
 
+SRC = ["https://*.youtube.com", "https://*.vimeo.com"]
+ORIGIN = "https://wiki.example.com"
+
+
 def images(page):
     _, res = page_blocks(page, [])
-    return writes.Images([], res, nolookup, {"up1"}, page["raw_html"])
+    return writes.Images([], res, nolookup, {"up1"}, page["raw_html"], SRC, ORIGIN)
 
 
 async def expect_error(code: str, coro):
@@ -70,8 +74,10 @@ async def main():
         PAGE, blocks, [writes.Op("delete", "b2"), writes.Op("str_replace", "b2", old="Alpha", new="x")], images(PAGE))))
     check("unknown image ref refused", await expect_error("unknown_image", writes.plan_edit(
         PAGE, blocks, [writes.Op("insert", "b1", content="![x](kb://upload/nope)")], images(PAGE))))
-    check("deleting most of the page trips shrink_guard", await expect_error("shrink_guard", writes.plan_edit(
-        PAGE, blocks, [writes.Op("delete", "b2"), writes.Op("delete", "b6"), writes.Op("delete", "b5")], images(PAGE))))
+    plan = await writes.plan_edit(PAGE, blocks, [writes.Op("delete", "b2"), writes.Op("delete", "b6"),
+                                                 writes.Op("delete", "b5")], images(PAGE))
+    check("deleting most of the page is allowed (shown in the diff)",
+          "Alpha" not in plan.html and "Beta" not in plan.html and plan.diff.count("[delete") == 3, plan.diff)
 
     keep_all = "\n".join(f"<!-- kb:keep {b.id} -->" for b in blocks)
     plan = await writes.plan_replace(PAGE, blocks, keep_all, images(PAGE))
@@ -88,8 +94,6 @@ async def main():
           plan.editor == "markdown" and plan.markdown == "## A\n\nText two.\n\n- x\n- y\n", repr(plan.markdown))
 
     # media blocks: iframe/video/audio can be changed or deleted, only to allowed sources
-    SRC = ["https://*.youtube.com", "https://*.vimeo.com"]
-    ORIGIN = "https://wiki.example.com"
     media_page = {"id": 3, "editor": "wysiwyg", "raw_html": (
         '<p id="bkmrk-t">Training video for the new line, with some words so the page has text in it.</p>\n'
         '<p id="bkmrk-v"><iframe src="https://www.youtube.com/embed/old" width="560" height="315" '
@@ -105,7 +109,7 @@ async def main():
                            'width="560"></iframe>', mb[1].content)
 
     async def media(op):
-        return await writes.plan_edit(media_page, mb, [op], images(media_page), SRC, ORIGIN)
+        return await writes.plan_edit(media_page, mb, [op], images(media_page))
 
     plan = await media(writes.Op("str_replace", "b2", old="embed/old", new="embed/new"))
     check("media str_replace: new address, wrapper and anchor kept",
@@ -144,6 +148,43 @@ async def main():
         check(f"media replace refused: {name}", await expect_error("format_mismatch", media(
             writes.Op("replace", "b2", content=html))))
     check("object embeds stay read-only", await expect_error("readonly_block", media(writes.Op("delete", "b4"))))
+    # inserting new embeds: on a line of their own, same allowlist
+    plan = await media(writes.Op("insert", "b1", content='Watch this first:\n'
+                                 '<iframe src="https://www.youtube.com/embed/new1" onload="x()" width="560"></iframe>\n'
+                                 'Then read on.'))
+    check("insert an iframe between text: allowed host kept, handler dropped, text around it kept",
+          '<p>Watch this first:</p><iframe src="https://www.youtube.com/embed/new1" width="560"></iframe>'
+          '<p>Then read on.</p>' in plan.html, plan.html)
+    check("insert diff shows the cleaned embed",
+          '+ <iframe src="https://www.youtube.com/embed/new1" width="560"></iframe>' in plan.diff, plan.diff)
+    plan = await media(writes.Op("insert", "b1", content='<video controls>\n  <source src="/attachments/9" '
+                                                         'type="video/mp4">\n</video>'))
+    check("insert a multi-line video from BookStack itself",
+          '<source src="/attachments/9" type="video/mp4"/>' in plan.html, plan.html)
+    for code, name, md in (("embed_not_allowed", "host not on the list", '<iframe src="https://evil.example.net/x"></iframe>'),
+                           ("format_mismatch", "iframe inside a sentence",
+                            'See <iframe src="https://www.youtube.com/embed/a"></iframe> here.'),
+                           ("format_mismatch", "unclosed iframe", '<iframe src="https://www.youtube.com/embed/a">'),
+                           ("format_mismatch", "an <object> tag", '<object data="https://www.youtube.com/a"></object>')):
+        check(f"insert embed refused: {name}", await expect_error(code, media(
+            writes.Op("insert", "b1", content=md))))
+    plan = await media(writes.Op("insert", "b1", content="```html\n<iframe src=\"https://evil.example.net\"></iframe>\n```"))
+    check("an iframe inside a code block is just code",
+          '<iframe src="https://evil' not in plan.html and '&lt;iframe src="https://evil' in plan.html,
+          plan.html)
+    md_page = {"id": 4, "editor": "markdown", "raw_html": '<p id="bkmrk-x">Text.</p>',
+               "markdown": "Text."}
+    mpb, _ = page_blocks(md_page, [])
+    plan = await writes.plan_edit(md_page, mpb, [writes.Op("insert", "b1", content=
+                                  '<iframe src="https://player.vimeo.com/video/5" onload="x()"></iframe>')],
+                                  images(md_page))
+    check("Markdown page stores the cleaned embed in its Markdown",
+          'src="https://player.vimeo.com/video/5"' in plan.markdown and "onload" not in plan.markdown,
+          repr(plan.markdown))
+    html, _ = await writes.plan_create('# New\n\n<iframe src="https://www.youtube.com/embed/c"></iframe>\n',
+                                       images(md_page))
+    check("create_page takes an embed too", 'src="https://www.youtube.com/embed/c"' in html, html)
+
     check("source list '*' allows any https host",
           writes.source_allowed("https://any.example.org/v", ["*"]))
 

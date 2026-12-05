@@ -24,8 +24,6 @@ from markdown_it import MarkdownIt
 
 from .blocks import EMBED_TAGS, MEDIA_TAGS, Block, ImageResolver, _is_markdown_safe, _to_markdown, clean_embed
 
-SHRINK_RATIO = 0.5          # refuse a change that removes more than half the page text
-SHRINK_MIN_CHARS = 200      # ... once the page has at least this much text
 DIFF_SIDE_LINES = 12
 DIFF_SIDE_CHARS = 1200
 DIFF_TOTAL_CHARS = 6000
@@ -153,24 +151,28 @@ def source_allowed(url: str, sources: list[str]) -> bool:
     return False
 
 
+def _lone_embed(html: str) -> Tag | None:
+    """The iframe/video/audio element if html is just that element (or that
+    element alone in a <p>/<div>, the way BookStack stores it)."""
+    soup = BeautifulSoup(f"<body>{html}</body>", "lxml")
+    if soup.body is None:
+        return None
+    nodes = [c for c in soup.body.children if isinstance(c, Tag) or str(c).strip()]
+    if len(nodes) == 1 and isinstance(nodes[0], Tag) and nodes[0].name in ("p", "div"):
+        nodes = [c for c in nodes[0].children if isinstance(c, Tag) or str(c).strip()]
+    if len(nodes) == 1 and isinstance(nodes[0], Tag) and nodes[0].name in EMBED_TAGS:
+        return nodes[0]
+    return None
+
+
 def embed(content: str, sources: list[str], own_origin: str) -> str:
     """Check and clean the new HTML for a media block: exactly one iframe, video
     or audio element whose every address is on the allowed list (or on BookStack
     itself). Returns the cleaned element."""
-    soup = BeautifulSoup(f"<body>{content}</body>", "lxml")
-    if soup.body is None:
-        raise EditError("format_mismatch", "a media block takes one <iframe>, <video> or <audio> element")
-    els = [c for c in soup.body.children if isinstance(c, Tag)]
-    stray = "".join(str(c) for c in soup.body.children if isinstance(c, NavigableString)).strip()
-    if len(els) == 1 and els[0].name in ("p", "div") and not stray:
-        inner = [c for c in els[0].children if isinstance(c, Tag)]
-        if len(inner) == 1 and not els[0].get_text(strip=True):
-            els = inner          # <p><iframe></iframe></p>, the way BookStack stores it
-    if len(els) != 1 or els[0].name not in EMBED_TAGS or stray:
-        found = els[0].name if len(els) == 1 else f"{len(els)} elements"
-        raise EditError("format_mismatch", f"a media block takes exactly one <iframe>, <video> or <audio> "
-                                           f"element, not {found}")
-    el = els[0]
+    el = _lone_embed(content)
+    if el is None:
+        raise EditError("format_mismatch", "an embed is exactly one <iframe>, <video> or <audio> element "
+                                           "with nothing else around it")
     addresses = [el.get("src", ""), el.get("poster", "")] + [s.get("src", "") for s in el.find_all("source")]
     addresses = [a for a in addresses if a]
     if not addresses:
@@ -217,10 +219,12 @@ def _set_anchor(html: str, anchor: str) -> str:
 
 
 class Images:
-    """Turn kb:// references in new content into real image addresses."""
+    """What new content may point at: kb:// image references (turned into real
+    image addresses) and embeds from the allowed sources."""
 
     def __init__(self, gallery: list[dict], resolver: ImageResolver, lookup: ImageLookup,
-                 uploads: set[str], page_html: str):
+                 uploads: set[str], page_html: str, embed_sources: list[str] = (), own_origin: str = ""):
+        self.embed_sources, self.own_origin = list(embed_sources), own_origin
         self.by_id = {str(g["id"]): g for g in gallery}
         self.resolver, self.lookup, self.uploads = resolver, lookup, uploads
         self.page_srcs = set(re.findall(r'(?:src|href)="([^"]+)"', page_html or ""))
@@ -272,10 +276,52 @@ class Images:
 
 
 # ---- rendering ----------------------------------------------------------------
-async def render_md(md: str, images: Images) -> list[str]:
-    html = sanitize(_md.render(md))
-    html = await images.check_html(html)
-    return _elements(html)
+EMBED_START_RE = re.compile(r"^\s*(?:<(?:p|div)\b[^>]*>\s*)?<(iframe|video|audio)\b", re.I)
+MEDIA_TAG_RE = re.compile(r"<\s*(?:" + "|".join(sorted(MEDIA_TAGS)) + r")\b", re.I)
+FENCE_RE = re.compile(r"^\s*(```|~~~)")
+
+
+def _md_embeds(md: str, images: Images) -> str:
+    """Check each embed in Markdown and put its cleaned HTML on lines of its own.
+    An embed starts a line with <iframe, <video or <audio (optionally inside a
+    <p>/<div>) and runs to its closing tag; media tags anywhere else are refused
+    rather than silently dropped."""
+    lines, out, i, fenced = md.split("\n"), [], 0, False
+    while i < len(lines):
+        line = lines[i]
+        if FENCE_RE.match(line):
+            fenced = not fenced
+        m = None if fenced else EMBED_START_RE.match(line)
+        if m:
+            close = re.compile(rf"</\s*{m.group(1)}\s*>", re.I)
+            j = i
+            while j < len(lines) and not close.search(lines[j]):
+                j += 1
+            if j == len(lines):
+                raise EditError("format_mismatch", f"<{m.group(1)}> has no closing tag")
+            block = "\n".join(lines[i:j + 1])
+            out += ["", embed(block, images.embed_sources, images.own_origin), ""]
+            i = j + 1
+            continue
+        if not fenced and MEDIA_TAG_RE.search(re.sub(r"`[^`]*`", "", line)):
+            raise EditError("format_mismatch", "put each <iframe>, <video> or <audio> on its own line, "
+                                               "with nothing else around it")
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
+async def render_md(md: str, images: Images) -> tuple[list[str], str]:
+    """Markdown -> list of top-level HTML elements, plus the Markdown as it will
+    be stored (embeds cleaned)."""
+    md = _md_embeds(md, images)
+    out: list[str] = []
+    for h in _elements(_md.render(md)):
+        if _lone_embed(h) is not None:     # checked and cleaned by _md_embeds
+            out.append(embed(h, images.embed_sources, images.own_origin))
+        else:
+            out += _elements(await images.check_html(sanitize(h)))
+    return out, md.strip("\n")
 
 
 def _looks_html(s: str) -> bool:
@@ -354,15 +400,9 @@ def _cap(text: str) -> str:
     return text[:DIFF_TOTAL_CHARS].rsplit("\n", 1)[0] + "\n… (change too long, showing the first part only)"
 
 
-def _finish(page: dict, segs: list[Segment], diff: str, stats: dict, images: Images,
-            before_text: str) -> Plan:
+def _finish(page: dict, segs: list[Segment], diff: str, stats: dict, images: Images) -> Plan:
     editor = page.get("editor") or "wysiwyg"
     html = "".join(s.html for s in segs)
-    after_text = text_of(html)
-    if len(before_text) >= SHRINK_MIN_CHARS and len(after_text) < len(before_text) * SHRINK_RATIO:
-        raise EditError("shrink_guard",
-                        f"this change would cut the page text from {len(before_text)} to "
-                        f"{len(after_text)} characters; make smaller edits, or ask the person to do it in BookStack")
     if editor == "markdown":
         parts = [_segment_markdown(s) for s in segs]
         return Plan(page["id"], "markdown", None, "\n\n".join(p for p in parts if p) + "\n",
@@ -381,13 +421,11 @@ class Op:
     new: str | None = None
 
 
-async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Images,
-                    embed_sources: list[str] = (), own_origin: str = "") -> Plan:
+async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Images) -> Plan:
     if not ops:
         raise EditError("no_ops", "pass at least one op")
     segs = segments(page, blocks)
     by_block = {f"b{s.pos}": s for s in segs if s.pos is not None}
-    before_text = text_of("".join(s.html for s in segs))
     replaced: dict[int, list[Segment]] = {}     # id(segment) -> what takes its place
     before: dict[int, list[Segment]] = {}
     after: dict[int, list[Segment]] = {}
@@ -404,11 +442,11 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
         if op.op == "insert":
             if not op.content or not op.content.strip():
                 raise EditError("bad_op", f"op {i}: insert needs content")
-            els = await render_md(op.content, images)
-            new = [Segment(h, md=op.content if j == 0 else "", new=True) for j, h in enumerate(els)]
+            els, md = await render_md(op.content, images)
+            new = [Segment(h, md=md if j == 0 else "", new=True) for j, h in enumerate(els)]
             (after if op.position == "after" else before).setdefault(id(seg), []).extend(new)
             where = "after" if op.position == "after" else "before"
-            diff += [f"[new, {where} {op.block}]", *_side("+ ", op.content), ""]
+            diff += [f"[new, {where} {op.block}]", *_side("+ ", md), ""]
             stats["added"] += len(els)
             continue
         if op.block in touched:
@@ -439,7 +477,7 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
         else:
             raise EditError("bad_op", f"op {i}: unknown op {op.op}")
         if b.type == "media":
-            new_embed = embed(content, list(embed_sources), own_origin)
+            new_embed = embed(content, images.embed_sources, images.own_origin)
             els = [_swap_embed(seg.html, new_embed)]
             content = new_embed
             md_src = None
@@ -451,7 +489,7 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
             els = _elements(html)
             md_src = None
         else:
-            els = await render_md(content, images)
+            els, content = await render_md(content, images)
             md_src = content
         if not els:
             raise EditError("bad_op", f"op {i}: the new content is empty; use delete to remove a block")
@@ -469,14 +507,13 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
         out += before.get(id(s), [])
         out += replaced.get(id(s), [s])
         out += after.get(id(s), [])
-    return _finish(page, out, "\n".join(diff).strip(), stats, images, before_text)
+    return _finish(page, out, "\n".join(diff).strip(), stats, images)
 
 
 # ---- replace_page ------------------------------------------------------------------
 async def plan_replace(page: dict, blocks: list[Block], content: str, images: Images) -> Plan:
     segs = segments(page, blocks)
     by_block = {f"b{s.pos}": s for s in segs if s.block is not None}
-    before_text = text_of("".join(s.html for s in segs))
     kept: list[str] = []
     out: list[Segment] = []
     shown_new: list[str] = []
@@ -503,7 +540,7 @@ async def plan_replace(page: dict, blocks: list[Block], content: str, images: Im
             continue
         if not val.strip():
             continue
-        els = await render_md(val, images)
+        els, val = await render_md(val, images)
         # give rewritten blocks with unchanged text their old anchor, so citations still land
         for j, h in enumerate(els):
             t = text_of(h)
@@ -542,13 +579,13 @@ async def plan_replace(page: dict, blocks: list[Block], content: str, images: Im
     stats = {"kept": len(kept), "blocks_before": len(blocks),
              "blocks_after": len([s for s in out if s.pos is not None or s.new]),
              "anchors_lost": len(old_ids - new_ids)}
-    return _finish(page, out, "\n".join(diff).strip() or "(no change to the content)", stats, images, before_text)
+    return _finish(page, out, "\n".join(diff).strip() or "(no change to the content)", stats, images)
 
 
 # ---- create_page --------------------------------------------------------------------
 async def plan_create(markdown: str, images: Images) -> tuple[str, str]:
     """Returns (html to create the page with, diff preview)."""
-    els = await render_md(markdown, images)
+    els, markdown = await render_md(markdown, images)
     if not els:
         raise EditError("bad_op", "the page content is empty")
     return "".join(els), "\n".join(_side("+ ", markdown)).strip()
