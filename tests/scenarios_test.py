@@ -123,10 +123,10 @@ async def read(agent: Agent, pid: int) -> dict:
     return d
 
 
-async def edit(agent: Agent, pid: int, ops: list[dict], reason: str = "Scenario edit", rev: int | None = None):
+async def edit(agent: Agent, pid: int, ops: list[dict], rev: int | None = None):
     if rev is None:
         rev = (await read(agent, pid))["page"]["revision"]
-    return await agent.call("edit_page", page_id=pid, base_revision=rev, reason=reason, ops=ops)
+    return await agent.call("edit_page", page_id=pid, base_revision=rev, ops=ops)
 
 
 async def gallery_ref(agent: Agent) -> str:
@@ -186,7 +186,7 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
     r, d, text = await edit(a, pid, [
         {"op": "insert", "block": intro["id"], "content": "Inserted after the intro."},
         {"op": "insert", "block": intro["id"], "position": "before", "content": "Inserted before the intro."},
-        {"op": "insert", "block": intro["id"], "content": "Second insert after the intro."}], "Two inserts")
+        {"op": "insert", "block": intro["id"], "content": "Second insert after the intro."}])
     q = await read(a, pid)
     texts = [b["content"] for b in q["blocks"]]
     i = texts.index(intro["content"])
@@ -199,7 +199,7 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
 
     # replace an md block with several paragraphs: first keeps the anchor
     r, d, text = await edit(a, pid, [{"op": "replace", "block": by(q, starts("Intro paragraph"))["id"],
-                                      "content": "New intro, part one.\n\nNew intro, part two."}], "Split intro")
+                                      "content": "New intro, part one.\n\nNew intro, part two."}])
     q = await read(a, pid)
     one = by(q, starts("New intro, part one"))
     check("replace md block with two paragraphs: saved, first keeps the anchor",
@@ -208,7 +208,7 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
 
     # replace a heading
     r, d, text = await edit(a, pid, [{"op": "replace", "block": by(q, starts("## Details"))["id"],
-                                      "content": "## More details"}], "Rename section")
+                                      "content": "## More details"}])
     q = await read(a, pid)
     h = by(q, starts("## More details"))
     check("replace heading: renamed, anchor kept", d.get("status") == "saved" and h["src"] == details_h["src"], text)
@@ -218,7 +218,7 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
     r, d, text = await edit(a, pid, [
         {"op": "replace", "block": by(q, starts("- alpha"))["id"], "content": "- alpha\n- beta\n- gamma"},
         {"op": "str_replace", "block": para3["id"], "old": "Detail paragraph 3.", "new": "Detail paragraph three."},
-        {"op": "delete", "block": by(q, starts("Detail paragraph 8."))["id"]}], "Three ops")
+        {"op": "delete", "block": by(q, starts("Detail paragraph 8."))["id"]}])
     q2 = await read(a, pid)
     check("several ops in one call: one save, one box, one revision",
           d.get("status") == "saved" and d.get("revision") == q["page"]["revision"] + 1
@@ -231,7 +231,7 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
     # html block replaced with HTML; scripts and handlers stripped, class kept
     r, d, text = await edit(a, pid, [{"op": "replace", "block": by(q2, lambda b: "gloves" in b["content"])["id"],
                                       "content": '<p class="callout warning" onclick="steal()">Wear gloves and '
-                                                 'goggles.<script>alert(1)</script></p>'}], "Add goggles")
+                                                 'goggles.<script>alert(1)</script></p>'}])
     raw = bs_page(pid)["raw_html"]
     check("html block takes HTML: saved with callout class, no script or onclick",
           d.get("status") == "saved" and 'class="callout warning"' in raw and "goggles" in raw
@@ -243,7 +243,7 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
     # merged table edited with str_replace inside the HTML
     tb = by(q, lambda b: "Merged header" in b["content"])
     r, d, text = await edit(a, pid, [{"op": "str_replace", "block": tb["id"], "old": "Merged header",
-                                      "new": "Pump settings"}], "Rename table header")
+                                      "new": "Pump settings"}])
     raw = bs_page(pid)["raw_html"]
     check("str_replace inside a merged-cell table keeps colspan", d.get("status") == "saved"
           and 'colspan="2"' in raw and "Pump settings" in raw, text)
@@ -253,24 +253,23 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
     gal_ref = await gallery_ref(a)
     r, d, text = await edit(a, pid, [{"op": "insert", "block": by(q, starts("## More details"))["id"],
                                       "content": "Same pump, again: ![Pump](kb://ext/1)\n\n"
-                                                 + gal_ref}], "Reuse images")
+                                                 + gal_ref}])
     raw = bs_page(pid)["raw_html"]
     check("reuse the page's outside image (kb://ext/1) and a gallery image (kb://img/N)",
           d.get("status") == "saved" and raw.count("https://example.org/pump.png") == 2 and "/uploads/images/" in raw,
           text)
-    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": "![x](kb://ext/9)"}], "Bad ext")
+    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": "![x](kb://ext/9)"}])
     check("kb://ext/N that is not on the page -> unknown_image", err(r, text, "unknown_image"), text)
-    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": "![x](kb://img/999999)"}], "Bad img")
+    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": "![x](kb://img/999999)"}])
     check("kb://img/N that does not exist -> unknown_image", err(r, text, "unknown_image"), text)
     r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1",
-                                      "content": "![x](data:image/png;base64,iVBORw0KGgo=)"}], "Inline data")
+                                      "content": "![x](data:image/png;base64,iVBORw0KGgo=)"}])
     check("base64 data: image in content -> unknown_image", err(r, text, "unknown_image"), text)
 
     # staged image into an existing page
     n_gal = len(gallery(pid))
     _, up, _ = await a.call("upload_image", image=image_b64("PNG"), mime_type="image/png", name="valve", alt="Valve")
-    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": f"![Valve]({up['ref']})"}],
-                            "Add valve photo")
+    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": f"![Valve]({up['ref']})"}])
     raw = bs_page(pid)["raw_html"]
     check("staged image inserted into an existing page: uploaded to its gallery, no kb:// left",
           d.get("status") == "saved" and len(gallery(pid)) == n_gal + 1 and "kb://" not in raw, text)
@@ -292,7 +291,7 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
     meddler = Meddler()
     async with Agent(a.url, KEYS["agent-admin"], meddler, EMPLOYEE) as m:
         r, d, text = await edit(m, pid, [{"op": "insert", "block": "b1", "content": "Racing edit."}],
-                                "Race", q["page"]["revision"])
+                                rev=q["page"]["revision"])
     raw = bs_page(pid)
     check("page changed while the box was open -> revision_conflict after accept, colleague's text kept",
           err(r, text, "revision_conflict") and raw["revision_count"] == before + 1
@@ -301,7 +300,7 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
     # closing the box (cancel) = declined, nothing written
     rev = bs_page(pid)["revision_count"]
     asker.answer = "cancel"
-    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": "Cancelled."}], "Cancel")
+    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": "Cancelled."}])
     asker.answer = "accept"
     check("closing the box -> declined (answer cancel), nothing written",
           d.get("status") == "declined" and d.get("answer") == "cancel" and bs_page(pid)["revision_count"] == rev,
@@ -311,38 +310,42 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
     q = await read(a, pid)
     n0 = len(asker.messages)
     paras = [b["id"] for b in q["blocks"] if b["content"].startswith("Detail paragraph")][:6]
-    r, _, text = await edit(a, pid, [{"op": "delete", "block": x} for x in paras], "Six deletes")
-    check("six deletes in one call -> too_many_deletes", err(r, text, "too_many_deletes"), text)
     r, _, text = await edit(a, pid, [{"op": "delete", "block": paras[0]},
-                                     {"op": "replace", "block": paras[0], "content": "x"}], "Same block twice")
+                                     {"op": "replace", "block": paras[0], "content": "x"}])
     check("two ops on one block -> bad_op", err(r, text, "bad_op"), text)
-    r, _, text = await edit(a, pid, [{"op": "replace", "block": paras[0], "content": "   "}], "Blank")
+    r, _, text = await edit(a, pid, [{"op": "replace", "block": paras[0], "content": "   "}])
     check("replace with blank content -> bad_op (use delete)", err(r, text, "bad_op"), text)
-    r, _, text = await edit(a, pid, [{"op": "insert", "block": paras[0]}], "No content")
+    r, _, text = await edit(a, pid, [{"op": "insert", "block": paras[0]}])
     check("insert without content -> bad_op", err(r, text, "bad_op"), text)
-    r, _, text = await edit(a, pid, [{"op": "str_replace", "block": paras[0], "old": "", "new": "x"}], "Empty old")
+    r, _, text = await edit(a, pid, [{"op": "str_replace", "block": paras[0], "old": "", "new": "x"}])
     check("str_replace with empty old -> bad_op", err(r, text, "bad_op"), text)
-    r, _, text = await edit(a, pid, [], "No ops")
+    r, _, text = await edit(a, pid, [])
     check("no ops -> refused", bool(r.is_error), text)
-    r, _, text = await edit(a, pid, [{"op": "delete", "block": paras[0]}], "ok")
-    check("reason shorter than 3 characters -> refused", bool(r.is_error), text)
-    r, _, text = await edit(a, pid, [{"op": "delete", "block": "seven"}], "Bad id")
+    r, _, text = await edit(a, pid, [{"op": "delete", "block": "seven"}])
     check("block id not like bN -> refused", bool(r.is_error), text)
-    r, _, text = await a.call("edit_page", page_id=999999, base_revision=1, reason="Missing page",
+    r, _, text = await a.call("edit_page", page_id=999999, base_revision=1,
                               ops=[{"op": "delete", "block": "b1"}])
     check("unknown page -> page_not_found", err(r, text, "page_not_found"), text)
     check("bad input never asks the person", len(asker.messages) == n0, str(len(asker.messages) - n0))
 
-    # long reason: BookStack summary stays within 180 characters
-    long_reason = "Explain the pump checks in more detail " + "x" * 100
-    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": "Long reason edit."}],
-                            long_reason[:140])
+    # no cap on deletes per call: add six short notes, then delete all six in one call
+    notes = [f"Scratch note {i}." for i in range(1, 7)]
+    await edit(a, pid, [{"op": "insert", "block": "b1", "content": "\n\n".join(notes)}])
+    q = await read(a, pid)
+    ids = [b["id"] for b in q["blocks"] if b["content"].startswith("Scratch note")]
+    r, d, text = await edit(a, pid, [{"op": "delete", "block": x} for x in ids])
+    check("six deletes in one call -> saved, all six in the box",
+          len(ids) == 6 and d.get("status") == "saved" and asker.messages[-1].count("[delete") == 6
+          and "Scratch note" not in bs_page(pid)["raw_html"], text)
+
+    # the BookStack revision summary is fixed: [AI] edit · person
+    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": "Summary check edit."}])
     try:
         last = summaries(pid)[-1]
-        check("long reason: revision summary cut to 180 characters",
-              d.get("status") == "saved" and len(last) <= 180 and last.startswith("[AI] Explain"), last)
+        check("revision summary is '[AI] edit · person'",
+              d.get("status") == "saved" and last == f"[AI] edit · {EMPLOYEE}", last)
     except FileNotFoundError:
-        print("     (docker not available: skipped the summary length check)")
+        print("     (docker not available: skipped the summary check)")
 
 
 # ---------------------------------------------------------------- replace_page
@@ -362,7 +365,7 @@ async def replace_page_cases(a: Agent, asker: Asker, pages: Pages):
          f"<!-- kb:keep {by(p, lambda b: b['type'] == 'image')['id']} -->",
          "A new closing paragraph written during the restructure.", f"![Pump room]({up['ref']})"])
     r, d, text = await a.call("replace_page", page_id=pid, base_revision=p["page"]["revision"],
-                              reason="Put details first", content=content)
+                              content=content)
     q = await read(a, pid)
     first = [b["content"][:16] for b in q["blocks"][:2]]
     raw = bs_page(pid)["raw_html"]
@@ -379,13 +382,13 @@ async def replace_page_cases(a: Agent, asker: Asker, pages: Pages):
     # bad keep markers and empty content
     q_rev = q["page"]["revision"]
     keep_all = "\n".join(f"<!-- kb:keep {b['id']} -->" for b in q["blocks"])
-    r, _, text = await a.call("replace_page", page_id=pid, base_revision=q_rev, reason="Unknown keep",
+    r, _, text = await a.call("replace_page", page_id=pid, base_revision=q_rev,
                               content=keep_all + "\n<!-- kb:keep b99 -->")
     check("keep marker for a block that does not exist -> block_not_found", err(r, text, "block_not_found"), text)
-    r, _, text = await a.call("replace_page", page_id=pid, base_revision=q_rev, reason="Keep twice",
+    r, _, text = await a.call("replace_page", page_id=pid, base_revision=q_rev,
                               content=keep_all + f"\n<!-- kb:keep {q['blocks'][0]['id']} -->")
     check("same block kept twice -> bad_op", err(r, text, "bad_op"), text)
-    r, d, text = await a.call("replace_page", page_id=pid, base_revision=q_rev, reason="No change", content=keep_all)
+    r, d, text = await a.call("replace_page", page_id=pid, base_revision=q_rev, content=keep_all)
     check("replace_page with every block kept: box says nothing changed",
           d.get("status") == "saved" and "(no change to the content)" in asker.messages[-1], asker.messages[-1][-200:])
     q_rev = bs_page(pid)["revision_count"]
@@ -393,7 +396,7 @@ async def replace_page_cases(a: Agent, asker: Asker, pages: Pages):
     # decline: nothing written and the staged image is not stored
     _, up2, _ = await a.call("upload_image", image=image_b64("PNG"), mime_type="image/png", name="unused", alt="Unused")
     asker.answer = "decline"
-    r, d, text = await a.call("replace_page", page_id=pid, base_revision=q_rev, reason="Declined rewrite",
+    r, d, text = await a.call("replace_page", page_id=pid, base_revision=q_rev,
                               content=keep_all + f"\n\n![Unused]({up2['ref']})")
     asker.answer = "accept"
     check("replace_page declined: nothing written, staged image not stored",
@@ -402,7 +405,7 @@ async def replace_page_cases(a: Agent, asker: Asker, pages: Pages):
 
     # a long rewrite is shortened in the box
     big = keep_all + "\n\n" + "\n\n".join(f"Added line {i}. {LONG}" for i in range(60))
-    r, d, text = await a.call("replace_page", page_id=pid, base_revision=q_rev, reason="Long addition", content=big)
+    r, d, text = await a.call("replace_page", page_id=pid, base_revision=q_rev, content=big)
     check("very long change: box is shortened with a note, save still complete",
           d.get("status") == "saved" and "change too long" in asker.messages[-1] and len(asker.messages[-1]) < 7000
           and "Added line 59." in bs_page(pid)["raw_html"], str(len(asker.messages[-1])))
@@ -414,7 +417,7 @@ async def replace_page_cases(a: Agent, asker: Asker, pages: Pages):
     content = (f"<!-- kb:keep {mp['blocks'][2]['id']} -->\n\n<!-- kb:keep {mp['blocks'][3]['id']} -->\n\n"
                "## One\n\nFirst section text for the markdown replace test, now moved below.\n")
     r, d, text = await a.call("replace_page", page_id=mid, base_revision=mp["page"]["revision"],
-                              reason="Swap sections", content=content)
+                              content=content)
     raw = bs_page(mid)
     check("replace_page on a Markdown page: still Markdown, new order",
           d.get("status") == "saved" and raw["editor"] == "markdown" and raw["markdown"].startswith("## Two"),
@@ -430,8 +433,7 @@ async def create_page_cases(a: Agent, asker: Asker, pages: Pages):
     gal_ref = await gallery_ref(a)
     md = (f"## Why\n\nScenario page about the quarterly zebra-valve inspection {stamp}, created in a chapter.\n\n"
           f"{gal_ref}\n\n## Steps\n\n1. Close the valve.\n2. Check the seal.\n")
-    r, d, text = await a.call("create_page", chapter_id=ch["id"], name=f"{PREFIX}create {stamp}", markdown=md,
-                              reason="New inspection page")
+    r, d, text = await a.call("create_page", chapter_id=ch["id"], name=f"{PREFIX}create {stamp}", markdown=md)
     pages.track(d.get("page_id"))
     raw = bs_page(d["page_id"]) if d.get("page_id") else {}
     check("create_page in a chapter: placed in that chapter and its book",
@@ -445,33 +447,35 @@ async def create_page_cases(a: Agent, asker: Asker, pages: Pages):
           any(x["page_id"] == d.get("page_id") for x in s.get("results", [])), json.dumps(s)[:300])
     _, h, _ = await a.call("kb_page_history", page_id=d["page_id"])
     check("new page history shows create_page", [c["tool"] for c in h.get("changes", [])] == ["create_page"])
+    try:
+        check("new page revision summary is '[AI] create · person'",
+              summaries(d["page_id"]) == [f"[AI] create · {EMPLOYEE}"], str(summaries(d["page_id"])))
+    except FileNotFoundError:
+        pass
 
     n_pages = httpx.get(f"{API}/pages", headers=BS_AUTH, params={"count": 1}).json()["total"]
     asker.answer = "decline"
-    r, d, text = await a.call("create_page", book_id=1, name=f"{PREFIX}declined {stamp}", markdown="Text.",
-                              reason="Declined page")
+    r, d, text = await a.call("create_page", book_id=1, name=f"{PREFIX}declined {stamp}", markdown="Text.")
     asker.answer = "accept"
     check("create_page declined: no page created", d.get("status") == "declined"
           and httpx.get(f"{API}/pages", headers=BS_AUTH, params={"count": 1}).json()["total"] == n_pages, json.dumps(d))
 
     n0 = len(asker.messages)
-    r, _, text = await a.call("create_page", name=f"{PREFIX}nowhere", markdown="Text.", reason="No place")
+    r, _, text = await a.call("create_page", name=f"{PREFIX}nowhere", markdown="Text.")
     check("create_page without book or chapter -> bad_op", err(r, text, "bad_op"), text)
-    r, _, text = await a.call("create_page", book_id=1, chapter_id=ch["id"], name=f"{PREFIX}both", markdown="Text.",
-                              reason="Both places")
+    r, _, text = await a.call("create_page", book_id=1, chapter_id=ch["id"], name=f"{PREFIX}both", markdown="Text.")
     check("create_page with both book and chapter -> bad_op", err(r, text, "bad_op"), text)
-    r, _, text = await a.call("create_page", book_id=999999, name=f"{PREFIX}ghost", markdown="Text.", reason="Ghost book")
+    r, _, text = await a.call("create_page", book_id=999999, name=f"{PREFIX}ghost", markdown="Text.")
     check("create_page in a missing book -> not_found", err(r, text, "not_found"), text)
-    r, _, text = await a.call("create_page", book_id=1, name=f"{PREFIX}blank", markdown="  \n ", reason="Blank page")
+    r, _, text = await a.call("create_page", book_id=1, name=f"{PREFIX}blank", markdown="  \n ")
     check("create_page with blank content -> bad_op", err(r, text, "bad_op"), text)
     r, _, text = await a.call("create_page", book_id=1, name=f"{PREFIX}outside img",
-                              markdown="![x](https://example.com/a.png)", reason="Outside image")
+                              markdown="![x](https://example.com/a.png)")
     check("create_page with an outside image -> unknown_image", err(r, text, "unknown_image"), text)
     check("create_page bad input never asks the person", len(asker.messages) == n0, str(len(asker.messages) - n0))
 
     async with Agent(a.url, KEYS["agent-contractor"], Asker(), "casey@example.com") as c:
-        r, _, text = await c.call("create_page", book_id=1, name=f"{PREFIX}contractor", markdown="Text.",
-                                  reason="Contractor page")
+        r, _, text = await c.call("create_page", book_id=1, name=f"{PREFIX}contractor", markdown="Text.")
         check("create_page with an account that cannot create -> not_permitted (or not_found)",
               bool(r.is_error) and ("not_permitted" in text or "not_found" in text), text)
 
@@ -507,22 +511,19 @@ async def upload_cases(a: Agent, asker: Asker, pages: Pages, mcp_url: str):
     _, up, _ = await a.call("upload_image", image=image_b64("PNG"), mime_type="image/png", name="mine", alt="Mine")
     pid = pages.make("upload")
     async with Agent(mcp_url, KEYS["agent-admin"], Asker(), "someone.else@example.com") as other:
-        r, _, text = await edit(other, pid, [{"op": "insert", "block": "b1", "content": f"![x]({up['ref']})"}],
-                                "Use another person's image")
+        r, _, text = await edit(other, pid, [{"op": "insert", "block": "b1", "content": f"![x]({up['ref']})"}])
         check("someone else's staged image -> unknown_image", err(r, text, "unknown_image"), text)
     # declined edit with a staged image stores nothing; the same ref still works afterwards
     asker.answer = "decline"
-    r, d, _ = await edit(a, pid, [{"op": "insert", "block": "b1", "content": f"![Mine]({up['ref']})"}], "Declined")
+    r, d, _ = await edit(a, pid, [{"op": "insert", "block": "b1", "content": f"![Mine]({up['ref']})"}])
     asker.answer = "accept"
     check("declined edit: staged image not stored", d.get("status") == "declined" and len(gallery(pid)) == 0)
-    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": f"![Mine]({up['ref']})"}], "Accepted")
+    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": f"![Mine]({up['ref']})"}])
     check("same staged ref works on the next try", d.get("status") == "saved" and len(gallery(pid)) == 1, text)
-    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": f"![Mine again]({up['ref']})"}],
-                            "Reuse ref")
+    r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": f"![Mine again]({up['ref']})"}])
     check("a staged ref can be used again (uploaded again)", d.get("status") == "saved" and len(gallery(pid)) == 2, text)
     if big_ref:
-        r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": f"![Big photo]({big_ref})"}],
-                                "Add the big photo")
+        r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": f"![Big photo]({big_ref})"}])
         g = gallery(pid)
         check("the big photo goes into the page and BookStack's gallery",
               d.get("status") == "saved" and len(g) == 3 and any(x["name"] == "big-photo" for x in g),
@@ -538,8 +539,7 @@ async def undo_and_history_cases(a: Agent, asker: Asker, pages: Pages, mcp_url: 
     _, up, _ = await a.call("upload_image", image=image_b64("PNG"), mime_type="image/png", name="gauge", alt="Gauge")
     p = await read(a, pid)
     r, d, text = await edit(a, pid, [{"op": "insert", "block": "b1", "content": f"![Gauge]({up['ref']})"},
-                                     {"op": "delete", "block": by(p, starts(marker))["id"]}],
-                            "Photo and trim")
+                                     {"op": "delete", "block": by(p, starts(marker))["id"]}])
     r, u, text = await a.call("undo_change", change_id=d.get("change_id"))
     now = bs_page(pid)
     check("undo an edit that added a photo and deleted a paragraph: content back",
@@ -559,7 +559,7 @@ async def undo_and_history_cases(a: Agent, asker: Asker, pages: Pages, mcp_url: 
     p = await read(a, pid)
     keep = "\n".join(f"<!-- kb:keep {b['id']} -->" for b in p["blocks"][1:])
     r, d, text = await a.call("replace_page", page_id=pid, base_revision=p["page"]["revision"],
-                              reason="New title section", content="## Summary\n\nPump checks, short version.\n\n" + keep)
+                              content="## Summary\n\nPump checks, short version.\n\n" + keep)
     before_undo = bs_page(pid)["revision_count"]
     r, u, text = await a.call("undo_change", change_id=d.get("change_id"))
     check("undo a replace_page: content back, one new revision",
@@ -570,7 +570,7 @@ async def undo_and_history_cases(a: Agent, asker: Asker, pages: Pages, mcp_url: 
     async with Agent(mcp_url, KEYS["agent-approval"], None, EMPLOYEE) as lc:
         p = await read(lc, pid)
         r, d, text = await edit(lc, pid, [{"op": "insert", "block": "b1", "content": "From the approval client."}],
-                                "Approval client edit", p["page"]["revision"])
+                                rev=p["page"]["revision"])
         r, u, text = await lc.call("undo_change", change_id=d.get("change_id"))
         check("client_approval key can undo its own change", u.get("status") == "undone", text)
         _, h, _ = await lc.call("kb_page_history", page_id=pid)
@@ -596,7 +596,7 @@ async def undo_and_history_cases(a: Agent, asker: Asker, pages: Pages, mcp_url: 
 
     # page deleted in BookStack after the AI change -> undo reports page_not_found
     gone = pages.make("deleted")
-    r, d, _ = await edit(a, gone, [{"op": "insert", "block": "b1", "content": "Soon deleted."}], "Before delete")
+    r, d, _ = await edit(a, gone, [{"op": "insert", "block": "b1", "content": "Soon deleted."}])
     httpx.delete(f"{API}/pages/{gone}", headers=BS_AUTH)
     r, _, text = await a.call("undo_change", change_id=d.get("change_id"))
     check("undo after the page was deleted -> page_not_found", err(r, text, "page_not_found"), text)
@@ -605,7 +605,7 @@ async def undo_and_history_cases(a: Agent, asker: Asker, pages: Pages, mcp_url: 
     async with Agent(mcp_url, KEYS["agent-contractor"], Asker(), "casey@example.com") as c:
         p = await read(c, pid)
         r, _, text = await edit(c, pid, [{"op": "insert", "block": "b1", "content": "No rights."}],
-                                "Contractor try", p["page"]["revision"])
+                                rev=p["page"]["revision"])
         _, h, _ = await c.call("kb_page_history", page_id=pid)
         failed_row = next((x for x in h["changes"] if x["status"] == "failed"), None)
         check("a refused write shows as failed in the history", failed_row is not None, json.dumps(h["changes"])[:300])

@@ -87,7 +87,7 @@ class IndexDB:
                   change_id bigserial PRIMARY KEY,
                   created_at timestamptz NOT NULL DEFAULT now(),
                   employee text NOT NULL, key_name text NOT NULL, client text,
-                  tool text NOT NULL, page_id int, page_name text, reason text,
+                  tool text NOT NULL, page_id int, page_name text,
                   status text NOT NULL,            -- saved | undone | failed
                   confirmed_by text,               -- elicitation | client_approval
                   editor text,
@@ -95,6 +95,7 @@ class IndexDB:
                   before_revision int, after_revision int, after_hash text,
                   stats jsonb, error text,
                   undone_at timestamptz, undo_revision int)""")
+            await c.execute("ALTER TABLE changes DROP COLUMN IF EXISTS reason")   # no longer recorded
             await c.execute("CREATE INDEX IF NOT EXISTS changes_page ON changes (page_id, change_id DESC)")
             await c.execute("INSERT INTO kb_meta VALUES ('index_signature', %s) "
                             "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (sig,))
@@ -153,7 +154,7 @@ class IndexDB:
 
     # ---- write log -----------------------------------------------------------
     async def add_change(self, row: dict) -> int:
-        cols = ["employee", "key_name", "client", "tool", "page_id", "page_name", "reason", "status",
+        cols = ["employee", "key_name", "client", "tool", "page_id", "page_name", "status",
                 "confirmed_by", "editor", "before_content", "after_content", "before_revision",
                 "after_revision", "after_hash", "stats", "error"]
         vals = [json.dumps(row.get(c)) if c == "stats" else row.get(c) for c in cols]
@@ -176,7 +177,7 @@ class IndexDB:
     async def page_changes(self, page_id: int, limit: int = 20) -> list[dict]:
         async with self.pool.connection() as c:
             return await (await c.execute(
-                "SELECT change_id, created_at, employee, client, tool, reason, status, confirmed_by, "
+                "SELECT change_id, created_at, employee, client, tool, status, confirmed_by, "
                 "before_revision, after_revision, stats, undone_at, undo_revision, error "
                 "FROM changes WHERE page_id = %s ORDER BY change_id DESC LIMIT %s",
                 (page_id, limit))).fetchall()

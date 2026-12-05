@@ -1,4 +1,4 @@
-# Local test setup: a BookStack instance plus a mock answer model.
+# Local test setup: a BookStack instance to run kb-mcp against.
 # Never used against the company server.
 services:
   bookstack-db:
@@ -38,17 +38,9 @@ services:
     ports:
       - "6875:80"
 
-  mock-llm:
-    build: .
-    command: ["python", "/testbed/mock_llm.py"]
-    volumes:
-      - ./testbed:/testbed:ro
-
   kb-mcp:
     environment:
       BOOKSTACK_URL: http://bookstack
-      LLM_BASE_URL: ${LLM_BASE_URL:-http://mock-llm:9000/v1}
-      LLM_MODEL: ${LLM_MODEL:-mock}
 
 volumes:
   bookstack-db-data:

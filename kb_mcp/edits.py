@@ -129,10 +129,6 @@ def declined(tool: str, w: Who, page_id: int | None, a: Answer) -> CallToolResul
                                                  "page_id": page_id})
 
 
-def _header(title: str, w: Who, reason: str, lines: list[str]) -> str:
-    return "\n".join([title, *lines, f"Reason: {reason}", f"Requested by: {w.employee}", ""])
-
-
 # ---- shared helpers -----------------------------------------------------------------
 def edit_error(e: Exception) -> ToolError:
     if isinstance(e, writes.EditError):
@@ -215,17 +211,17 @@ def _version_check(page: dict, base_revision: int) -> None:
 
 
 async def _save(tool: str, w: Who, bs: BookStack, page: dict, meta: dict, plan: writes.Plan,
-                reason: str, a: Answer) -> CallToolResult:
+                a: Answer) -> CallToolResult:
     """Write a confirmed plan, log it and re-index the page."""
     pid = page["id"]
     before = page.get("markdown") if plan.editor == "markdown" else page.get("raw_html")
     row = {"employee": w.employee, "key_name": w.cred.name, "client": w.client, "tool": tool,
-           "page_id": pid, "page_name": page["name"], "reason": reason, "confirmed_by": a.via,
+           "page_id": pid, "page_name": page["name"], "confirmed_by": a.via,
            "editor": plan.editor, "before_content": before, "before_revision": page.get("revision_count"),
            "stats": plan.stats}
     try:
         urls = await _push_uploads(bs, pid, plan.uploads, w)
-        body = {"changelog": changelog(f"[AI] {reason} · {w.employee}"), "tags": _merged_tags(page)}
+        body = {"changelog": changelog(f"[AI] edit · {w.employee}"), "tags": _merged_tags(page)}
         if plan.editor == "markdown":
             body["markdown"] = writes.fill_uploads(plan.markdown, urls)
         else:
@@ -260,7 +256,7 @@ async def revisions_url(bs: BookStack, page: dict) -> str:
 
 
 def _log_fields(row: dict) -> dict:
-    return {k: row.get(k) for k in ("tool", "status", "employee", "key_name", "client", "page_id", "reason",
+    return {k: row.get(k) for k in ("tool", "status", "employee", "key_name", "client", "page_id",
                                     "confirmed_by", "before_revision", "after_revision", "stats", "error")}
 
 
@@ -290,31 +286,26 @@ async def _plan_edit(w: Who, page_id: int, ops: list[EditOp]):
     return bs, page, meta, plan
 
 
-async def confirm_edit(page_id: int, base_revision: int, reason: str, ops: list[EditOp], ctx: Context):
+async def confirm_edit(page_id: int, base_revision: int, ops: list[EditOp], ctx: Context):
     w = who(ctx)
     try:
         bs, page, meta, plan = await _plan_edit(w, page_id, ops)
     except (writes.EditError, BookStackError) as e:
         raise edit_error(e)
     _version_check(page, base_revision)
-    msg = _header(f"Change knowledge base page \"{page['name']}\"?", w, reason,
-                  [f"Link: {meta['url']}", f"Current revision: {page.get('revision_count')}"]) + "\n" + plan.diff + \
-        "\n\nIf you accept, this is written to BookStack, shows in the revision history, and can be undone."
-    return await ask(ctx, w.cred, msg)
+    return await ask(ctx, w.cred, f"Change \"{page['name']}\"?\n\n{plan.diff}")
 
 
 @mcp.tool(description=(
     "Change a knowledge base page by blocks. Read the page with read_page first and pass its revision as "
     "base_revision. ops refer to block ids (b1, b2...) of that revision: replace, insert (after/before), "
-    "delete (at most 5 per call) or str_replace (exact, unique text inside one block). md and heading blocks "
+    "delete or str_replace (exact, unique text inside one block). md and heading blocks "
     "take Markdown; html blocks take HTML. Read-only blocks (drawio, include, media) cannot be changed. "
     "The person is shown the change and must agree in their chat app before anything is written; if they "
     "decline, status is declined and nothing changed. Returns change_id for undo_change."))
 async def edit_page(
     page_id: int,
     base_revision: Annotated[int, Field(description="The page revision you read (read_page page.revision).")],
-    reason: Annotated[str, Field(min_length=3, max_length=140, description="Why, in the person's words. "
-                                                                           "Shown to them and saved in the revision history.")],
     ops: Annotated[list[EditOp], Field(min_length=1, max_length=20)],
     ctx: Context,
     confirm: Annotated[ElicitationResult[Confirm], Resolve(confirm_edit)],
@@ -328,7 +319,7 @@ async def edit_page(
     except (writes.EditError, BookStackError) as e:
         raise edit_error(e)
     _version_check(page, base_revision)    # changed while the person was deciding?
-    return await _save("edit_page", w, bs, page, meta, plan, reason, a)
+    return await _save("edit_page", w, bs, page, meta, plan, a)
 
 
 # ---- replace_page ---------------------------------------------------------------------
@@ -340,17 +331,14 @@ async def _plan_replace(w: Who, page_id: int, content: str):
     return bs, page, meta, plan
 
 
-async def confirm_replace(page_id: int, base_revision: int, reason: str, content: str, ctx: Context):
+async def confirm_replace(page_id: int, base_revision: int, content: str, ctx: Context):
     w = who(ctx)
     try:
         bs, page, meta, plan = await _plan_replace(w, page_id, content)
     except (writes.EditError, BookStackError) as e:
         raise edit_error(e)
     _version_check(page, base_revision)
-    msg = _header(f"Rewrite the whole knowledge base page \"{page['name']}\"?", w, reason,
-                  [f"Link: {meta['url']}", f"Current revision: {page.get('revision_count')}"]) + "\n" + plan.diff + \
-        "\n\nIf you accept, this is written to BookStack, shows in the revision history, and can be undone."
-    return await ask(ctx, w.cred, msg)
+    return await ask(ctx, w.cred, f"Rewrite \"{page['name']}\"?\n\n{plan.diff}")
 
 
 @mcp.tool(description=(
@@ -362,7 +350,6 @@ async def confirm_replace(page_id: int, base_revision: int, reason: str, content
 async def replace_page(
     page_id: int,
     base_revision: int,
-    reason: Annotated[str, Field(min_length=3, max_length=140)],
     content: Annotated[str, Field(min_length=1)],
     ctx: Context,
     confirm: Annotated[ElicitationResult[Confirm], Resolve(confirm_replace)],
@@ -376,7 +363,7 @@ async def replace_page(
     except (writes.EditError, BookStackError) as e:
         raise edit_error(e)
     _version_check(page, base_revision)
-    return await _save("replace_page", w, bs, page, meta, plan, reason, a)
+    return await _save("replace_page", w, bs, page, meta, plan, a)
 
 
 # ---- create_page -----------------------------------------------------------------------
@@ -418,17 +405,15 @@ def _no_lookup(bs: BookStack):
     return lookup
 
 
-async def confirm_create(name: str, markdown: str, reason: str, ctx: Context,
+async def confirm_create(name: str, markdown: str, ctx: Context,
                          book_id: int | None = None, chapter_id: int | None = None,
                          tags: list[Tag] | None = None):
     w = who(ctx)
     _, where, _, preview, _ = await _plan_create(w, book_id, chapter_id, markdown)
-    lines = [f"Location: {where}"]
+    lines = [f"Create \"{name}\" in {where}?"]
     if tags:
         lines.append("Tags: " + ", ".join(f"{t.name}={t.value}" if t.value else t.name for t in tags))
-    msg = _header(f"Create knowledge base page \"{name}\"?", w, reason, lines) + "\n" + writes._cap(preview) + \
-        "\n\nIf you accept, this page is created in BookStack. A new page can't be undone with undo_change; delete it in BookStack instead."
-    return await ask(ctx, w.cred, msg)
+    return await ask(ctx, w.cred, "\n".join(lines) + "\n\n" + writes._cap(preview))
 
 
 @mcp.tool(description=(
@@ -438,7 +423,6 @@ async def confirm_create(name: str, markdown: str, reason: str, ctx: Context,
 async def create_page(
     name: Annotated[str, Field(min_length=1, max_length=255)],
     markdown: Annotated[str, Field(min_length=1)],
-    reason: Annotated[str, Field(min_length=3, max_length=140)],
     ctx: Context,
     confirm: Annotated[ElicitationResult[Confirm], Resolve(confirm_create)],
     book_id: int | None = None,
@@ -450,11 +434,11 @@ async def create_page(
     if a.action != "accept":
         return declined("create_page", w, None, a)
     bs, where, html, _, uploads = await _plan_create(w, book_id, chapter_id, markdown)
-    body = {"name": name, "html": html, "changelog": changelog(f"[AI] {reason} · {w.employee}"),
+    body = {"name": name, "html": html, "changelog": changelog(f"[AI] create · {w.employee}"),
             "tags": _merged_tags({}, [t.model_dump() for t in tags or []])}
     body["chapter_id" if chapter_id else "book_id"] = chapter_id or book_id
     row = {"employee": w.employee, "key_name": w.cred.name, "client": w.client, "tool": "create_page",
-           "page_name": name, "reason": reason, "confirmed_by": a.via, "editor": "wysiwyg",
+           "page_name": name, "confirmed_by": a.via, "editor": "wysiwyg",
            "stats": {"blocks": html.count("</")}}
     try:
         page = await bs.post("pages", body)
@@ -463,7 +447,7 @@ async def create_page(
             urls = await _push_uploads(bs, page["id"], uploads, w)
             page = await bs.put(f"pages/{page['id']}", {
                 "html": writes.fill_uploads(html, urls),
-                "changelog": changelog(f"[AI] {reason}: add images · {w.employee}")})
+                "changelog": changelog(f"[AI] create · {w.employee}")})
     except (BookStackError, ToolError) as e:
         err = e if isinstance(e, ToolError) else edit_error(e)
         row.update(status="failed", error=str(err))
@@ -567,7 +551,7 @@ async def undo_change(change_id: int, ctx: Context) -> CallToolResult:
 
 # ---- kb_page_history ------------------------------------------------------------------------
 @mcp.tool(description=(
-    "Recent AI changes to a page (who asked, why, saved/undone/failed) plus its current revision and a link "
+    "Recent AI changes to a page (who asked, saved/undone/failed) plus its current revision and a link "
     "to the full revision history in BookStack."))
 async def kb_page_history(page_id: int, ctx: Context,
                           limit: Annotated[int, Field(ge=1, le=50)] = 10) -> CallToolResult:
@@ -580,12 +564,12 @@ async def kb_page_history(page_id: int, ctx: Context,
     rows = await st().db.page_changes(page_id, limit)
     history = await revisions_url(bs, page)
     changes = [{"change_id": r["change_id"], "at": r["created_at"].isoformat(timespec="seconds"),
-                "employee": r["employee"], "client": r["client"], "tool": r["tool"], "reason": r["reason"],
+                "employee": r["employee"], "client": r["client"], "tool": r["tool"],
                 "status": r["status"], "confirmed_by": r["confirmed_by"],
                 "revision": r["after_revision"], "undo_revision": r["undo_revision"]} for r in rows]
     lines = [f"\"{page['name']}\" is at revision {page.get('revision_count')}. Full revision history: {history}"]
     lines += [f"#{c['change_id']} {c['at']} {c['employee']} {c['tool']} {c['status']}"
-              + (f" -> revision {c['revision']}" if c["revision"] else "") + f": {c['reason']}" for c in changes]
+              + (f" -> revision {c['revision']}" if c["revision"] else "") for c in changes]
     if not changes:
         lines.append("No AI changes to this page yet.")
     return result("\n".join(lines), {"page_id": page_id, "revision": page.get("revision_count"),

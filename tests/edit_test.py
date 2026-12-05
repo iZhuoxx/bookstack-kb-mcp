@@ -140,7 +140,6 @@ async def run(mcp_url: str, created: list[int]):
               "## Notes\n\nDescale the machine every month. Use only the approved descaler from the store.\n")
         n0 = len(asker.messages)
         _, d, text = await admin.call("create_page", book_id=1, name=f"AI edit test {stamp}", markdown=md,
-                                      reason="Write down the coffee machine cleaning steps",
                                       tags=[{"name": "topic", "value": "test"}])
         check("create_page: person is asked once, then the page is created",
               d.get("status") == "saved" and len(asker.messages) == n0 + 1, json.dumps(d)[:300])
@@ -163,7 +162,7 @@ async def run(mcp_url: str, created: list[int]):
 
         # ---- edit_page accepted
         n0 = len(asker.messages)
-        _, d, text = await admin.call("edit_page", page_id=pid, base_revision=rev, reason="Run it three times now",
+        _, d, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
                                       ops=[{"op": "str_replace", "block": steps["id"], "old": "twice",
                                             "new": "three times"}])
         check("edit_page accepted: saved with a new revision and change_id",
@@ -171,8 +170,10 @@ async def run(mcp_url: str, created: list[int]):
         msg = asker.messages[-1] if len(asker.messages) > n0 else ""
         check("confirmation box shows the block diff",
               "- 2. Run the cleaning cycle twice." in msg and "+ 2. Run the cleaning cycle three times." in msg
-              and "  1. Empty the drip tray." in msg
-              and "Reason: Run it three times now" in msg and f"Requested by: {EMPLOYEE}" in msg, msg[:500])
+              and "  1. Empty the drip tray." in msg, msg[:500])
+        check("confirmation box is the page title plus the diff only",
+              msg.startswith(f'Change "{page["page"]["name"]}"?\n\n') and "Reason" not in msg
+              and "Requested by" not in msg and "If you accept" not in msg, msg[:300])
         edit1 = d.get("change_id")
         _, page2, _ = await admin.call("read_page", page_id=pid)
         steps2 = block(page2, "1. Empty")
@@ -187,7 +188,7 @@ async def run(mcp_url: str, created: list[int]):
 
         # ---- declined
         asker.answer = "decline"
-        _, d, text = await admin.call("edit_page", page_id=pid, base_revision=rev, reason="Try a decline",
+        _, d, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
                                       ops=[{"op": "delete", "block": notes["id"]}])
         asker.answer = "accept"
         check("declined: status declined, not an error", d.get("status") == "declined", json.dumps(d))
@@ -195,37 +196,37 @@ async def run(mcp_url: str, created: list[int]):
 
         # ---- checks that stop before asking
         n0 = len(asker.messages)
-        r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev - 1, reason="Stale edit",
+        r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev - 1,
                                       ops=[{"op": "delete", "block": notes["id"]}])
         check("stale base_revision -> revision_conflict", r.is_error and "revision_conflict" in text, text)
-        r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev, reason="No match",
+        r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
                                       ops=[{"op": "str_replace", "block": notes["id"], "old": "banana", "new": "x"}])
         check("str_replace with unknown text -> no_match", r.is_error and "no_match" in text, text)
-        r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev, reason="Two matches",
+        r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
                                       ops=[{"op": "str_replace", "block": notes["id"], "old": "the", "new": "a"}])
         check("str_replace with repeated text -> multiple_matches", r.is_error and "multiple_matches" in text, text)
-        r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev, reason="Outside image",
+        r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
                                       ops=[{"op": "insert", "block": notes["id"],
                                             "content": "![x](https://example.com/x.png)"}])
         check("image from outside BookStack -> unknown_image", r.is_error and "unknown_image" in text, text)
-        r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev, reason="Missing block",
+        r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
                                       ops=[{"op": "delete", "block": "b99"}])
         check("unknown block id -> block_not_found", r.is_error and "block_not_found" in text, text)
-        r, _, text = await admin.call("replace_page", page_id=pid, base_revision=rev, reason="Shrink", content="Short.")
+        r, _, text = await admin.call("replace_page", page_id=pid, base_revision=rev, content="Short.")
         check("replace_page that removes most text -> shrink_guard", r.is_error and "shrink_guard" in text, text)
 
         _, p7, _ = await admin.call("read_page", page_id=7)
         inc = next(b for b in p7["blocks"] if b["type"] == "include")
-        r, _, text = await admin.call("edit_page", page_id=7, base_revision=p7["page"]["revision"], reason="Edit include",
+        r, _, text = await admin.call("edit_page", page_id=7, base_revision=p7["page"]["revision"],
                                       ops=[{"op": "replace", "block": inc["id"], "content": "plain"}])
         check("read-only include block -> readonly_block", r.is_error and "readonly_block" in text, text)
         r, _, text = await admin.call("replace_page", page_id=7, base_revision=p7["page"]["revision"],
-                                      reason="Drop include", content="# Only this\n\nNew text " * 20)
+                                      content="# Only this\n\nNew text " * 20)
         check("replace_page must keep read-only blocks -> readonly_block", r.is_error and "readonly_block" in text, text)
 
         _, p6, _ = await admin.call("read_page", page_id=6)
         callout = next(b for b in p6["blocks"] if b["type"] == "html")
-        r, _, text = await admin.call("edit_page", page_id=6, base_revision=p6["page"]["revision"], reason="Markdown into html",
+        r, _, text = await admin.call("edit_page", page_id=6, base_revision=p6["page"]["revision"],
                                       ops=[{"op": "replace", "block": callout["id"], "content": "Plain words"}])
         check("Markdown sent to an html block -> format_mismatch", r.is_error and "format_mismatch" in text, text)
         check("none of these asked the person", len(asker.messages) == n0, str(len(asker.messages) - n0))
@@ -237,8 +238,7 @@ async def run(mcp_url: str, created: list[int]):
         keep = "\n".join(f"<!-- kb:keep {i} -->" for i in ids[:4])
         new_content = (f"{keep}\n\n## Notes\n\nDescale the machine every two weeks. Use only the approved "
                        "descaler from the store. Log each descale in the maintenance book.\n")
-        _, d, text = await admin.call("replace_page", page_id=pid, base_revision=rev, reason="Descale more often",
-                                      content=new_content)
+        _, d, text = await admin.call("replace_page", page_id=pid, base_revision=rev, content=new_content)
         check("replace_page with keep markers: saved", d.get("status") == "saved", text)
         replace_id = d.get("change_id")
         check("replace_page confirmation shows a line diff",
@@ -265,7 +265,7 @@ async def run(mcp_url: str, created: list[int]):
 
         # undo_conflict: someone edits in BookStack after the AI save
         rev = back["page"]["revision"]
-        _, d, _ = await admin.call("edit_page", page_id=pid, base_revision=rev, reason="Add a tip",
+        _, d, _ = await admin.call("edit_page", page_id=pid, base_revision=rev,
                                    ops=[{"op": "insert", "block": notes["id"], "content": "Tip: keep spare filters."}])
         tip_change = d.get("change_id")
         raw = bs_page(pid)
@@ -295,14 +295,14 @@ async def run(mcp_url: str, created: list[int]):
 
     # ---- client without confirmation boxes
     async with Agent(mcp_url, KEYS["agent-admin"], None, EMPLOYEE) as plain:
-        r, _, text = await plain.call("edit_page", page_id=pid, base_revision=rev, reason="No box",
+        r, _, text = await plain.call("edit_page", page_id=pid, base_revision=rev,
                                       ops=[{"op": "insert", "block": "b1", "content": "Should not be saved."}])
         check("client without elicitation -> confirmation_unavailable", r.is_error and "confirmation_unavailable" in text, text)
         check("... and nothing written", bs_page(pid)["revision_count"] == rev)
 
     # ---- client_approval key (client asks before every call itself)
     async with Agent(mcp_url, KEYS["agent-approval"], None, EMPLOYEE) as lc:
-        _, d, text = await lc.call("edit_page", page_id=pid, base_revision=rev, reason="Approved in the client",
+        _, d, text = await lc.call("edit_page", page_id=pid, base_revision=rev,
                                    ops=[{"op": "insert", "block": "b2", "content": "Added through a client_approval key."}])
         check("client_approval key: saved without a server-side box", d.get("status") == "saved", text)
         approval_change = d.get("change_id")
@@ -310,7 +310,7 @@ async def run(mcp_url: str, created: list[int]):
 
     # ---- contractor may read the page but not edit it in BookStack
     async with Agent(mcp_url, KEYS["agent-contractor"], Asker(), "casey@example.com") as contractor:
-        r, _, text = await contractor.call("edit_page", page_id=pid, base_revision=rev, reason="Contractor edit",
+        r, _, text = await contractor.call("edit_page", page_id=pid, base_revision=rev,
                                            ops=[{"op": "insert", "block": "b2", "content": "Contractor text."}])
         check("account without edit rights -> not_permitted after the answer", r.is_error and "not_permitted" in text, text)
         r, _, text = await contractor.call("undo_change", change_id=approval_change)
@@ -324,7 +324,7 @@ async def run(mcp_url: str, created: list[int]):
         async with Client(streamable_http_client(mcp_url, http_client=http), mode="2026-07-28",
                           elicitation_callback=modern_asker) as client:
             check("modern client negotiated 2026-07-28", client.protocol_version == "2026-07-28", client.protocol_version)
-            r = await client.call_tool("edit_page", {"page_id": pid, "base_revision": rev, "reason": "Modern protocol",
+            r = await client.call_tool("edit_page", {"page_id": pid, "base_revision": rev,
                                                      "ops": [{"op": "insert", "block": "b2",
                                                               "content": "Added over the new protocol."}]})
             d = r.structured_content or {}
@@ -332,7 +332,7 @@ async def run(mcp_url: str, created: list[int]):
                   json.dumps(d)[:300] + f" asked={len(modern_asker.messages)}")
             rev = d.get("revision", rev)
             modern_asker.answer = "decline"
-            r = await client.call_tool("edit_page", {"page_id": pid, "base_revision": rev, "reason": "Modern decline",
+            r = await client.call_tool("edit_page", {"page_id": pid, "base_revision": rev,
                                                      "ops": [{"op": "insert", "block": "b2", "content": "Nope."}]})
             check("modern protocol: decline -> declined", (r.structured_content or {}).get("status") == "declined",
                   str(r.structured_content))
@@ -351,7 +351,7 @@ async def run(mcp_url: str, created: list[int]):
         _, page, _ = await admin.call("read_page", page_id=mdpage["id"])
         para = block(page, "Alpha text")
         _, d, text = await admin.call("edit_page", page_id=mdpage["id"], base_revision=page["page"]["revision"],
-                                      reason="Fix wording", ops=[{"op": "str_replace", "block": para["id"],
+                                      ops=[{"op": "str_replace", "block": para["id"],
                                                                   "old": "Alpha text", "new": "Alpha words"}])
         raw = bs_page(mdpage["id"])
         check("Markdown page stays a Markdown page", d.get("status") == "saved" and raw["editor"] == "markdown"
@@ -369,8 +369,8 @@ async def run(mcp_url: str, created: list[int]):
                               'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" bookstack -N -e '
                               f'"select summary from page_revisions where page_id={pid} order by id"'],
                              capture_output=True, text=True, timeout=20).stdout
-        check("BookStack revision summary says AI, reason and person",
-              f"[AI] Run it three times now · {EMPLOYEE}" in out and "[AI] Undo #" in out, out[-400:])
+        check("BookStack revision summary says AI, the kind of change and the person",
+              f"[AI] edit · {EMPLOYEE}" in out and "[AI] Undo #" in out, out[-400:])
         logs = subprocess.run(["docker", "logs", "kb-mcp-kb-mcp-1"], capture_output=True, text=True, timeout=20)
         lines = [json.loads(x) for x in (logs.stdout + logs.stderr).splitlines() if x.startswith('{"ts"')]
         kinds = {(x["tool"], x["status"]) for x in lines if x.get("kind") == "kb_write"}

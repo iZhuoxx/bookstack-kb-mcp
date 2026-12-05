@@ -1,6 +1,6 @@
 """End-to-end test of the read-only MCP server against the local BookStack testbed.
 
-    python tests/e2e_test.py [--mcp http://localhost:8080/mcp] [--expect-llm]
+    python tests/e2e_test.py [--mcp http://localhost:8080/mcp] [--webhook]
 
 Uses the MCP keys in config/dev-mcp-keys.json (written by testbed/seed.py)."""
 from __future__ import annotations
@@ -58,7 +58,7 @@ def page_ids(results: list[dict]) -> set[int]:
     return {r["page_id"] for r in results}
 
 
-async def main(mcp_url: str, expect_llm: bool, with_webhook: bool):
+async def main(mcp_url: str, with_webhook: bool):
     base = mcp_url.rsplit("/mcp", 1)[0]
     r = httpx.post(mcp_url, json={})
     check("no key -> 401", r.status_code == 401, str(r.status_code))
@@ -67,8 +67,8 @@ async def main(mcp_url: str, expect_llm: bool, with_webhook: bool):
 
     async with Agent(mcp_url, KEYS["agent-admin"]) as admin, Agent(mcp_url, KEYS["agent-contractor"]) as contractor:
         tools = {t.name for t in (await admin._sess.list_tools()).tools}
-        check("6 read tools + 6 edit tools listed",
-              tools == {"kb_search", "kb_browse", "read_page", "view_image", "kb_answer", "kb_cite",
+        check("5 read tools + 6 edit tools listed",
+              tools == {"kb_search", "kb_browse", "read_page", "view_image", "kb_cite",
                         "edit_page", "replace_page", "create_page", "upload_image", "undo_change",
                         "kb_page_history"}, str(tools))
         prompts = {p.name for p in (await admin._sess.list_prompts()).prompts}
@@ -168,16 +168,6 @@ async def main(mcp_url: str, expect_llm: bool, with_webhook: bool):
         _, d, _ = await admin.call("kb_cite", answer='<cite src="p6#bkmrk-does-not-exist" q="Compare the uploaded program with the last backup">x</cite>')
         check("kb_cite: stale anchor relocated by quote", d["citations"] and d["citations"][0]["anchor_moved"], json.dumps(d)[:300])
 
-        # --- kb_answer
-        _, d, text = await admin.call("kb_answer", question="What is the maximum time an alarm can be shelved?")
-        if expect_llm:
-            check("kb_answer with model: answered", d.get("mode") == "answered", d.get("mode"))
-            check("kb_answer: valid citation kept", len(d["citations"]) >= 1, json.dumps(d)[:400])
-            check("kb_answer: model's invented citation rejected", any(x["reason"] == "quote_not_found" for x in d["rejected"]))
-        else:
-            check("kb_answer without model: context_only with sources", d.get("mode") == "context_only" and d["sources"], str(d)[:200])
-            check("context_only text carries the protocol", "<cite src=" in text and "kb_cite" in text)
-
         # --- webhook sync: edit a page in BookStack, the index follows
         if with_webhook:
             tok = f"Token {ADMIN_TOKEN['token_id']}:{ADMIN_TOKEN['token_secret']}"
@@ -210,7 +200,6 @@ async def main(mcp_url: str, expect_llm: bool, with_webhook: bool):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--mcp", default="http://localhost:8080/mcp")
-    ap.add_argument("--expect-llm", action="store_true")
     ap.add_argument("--webhook", action="store_true")
     a = ap.parse_args()
-    asyncio.run(main(a.mcp, a.expect_llm, a.webhook))
+    asyncio.run(main(a.mcp, a.webhook))

@@ -34,9 +34,6 @@ class Settings:
     embedding_api_key: str = ""
     embedding_model: str = ""
     embedding_dim: int = 384
-    llm_base_url: str = ""
-    llm_api_key: str = ""
-    llm_model: str = ""
     reconcile_seconds: int = 300
     confirm_minutes: float = 30              # how long an edit waits for the person's answer
     visible_cache_seconds: int = 60
@@ -60,9 +57,6 @@ class Settings:
             embedding_api_key=e("EMBEDDING_API_KEY", ""),
             embedding_model=e("EMBEDDING_MODEL", ""),
             embedding_dim=int(e("EMBEDDING_DIM", "384") or 384),
-            llm_base_url=e("LLM_BASE_URL", "").rstrip("/"),
-            llm_api_key=e("LLM_API_KEY", ""),
-            llm_model=e("LLM_MODEL", ""),
             reconcile_seconds=int(e("RECONCILE_SECONDS", "300") or 300),
             confirm_minutes=float(e("KB_CONFIRM_MINUTES", "30") or 30),
             host=e("KB_HOST", "0.0.0.0"),

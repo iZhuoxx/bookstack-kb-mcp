@@ -1,7 +1,6 @@
 """BookStack knowledge MCP server (Streamable HTTP).
 
-Read tools: kb_search, kb_browse, read_page, view_image, kb_answer,
-kb_cite, plus the prompt `citation_protocol`. Edit tools live in
+Read tools: kb_search, kb_browse, read_page, view_image, kb_cite, plus the prompt `citation_protocol`. Edit tools live in
 edits.py: edit_page, replace_page, create_page, upload_image, undo_change,
 kb_page_history.
 
@@ -35,7 +34,6 @@ from .bookstack import BookStack, BookStackError
 from .config import BookStackCredential, Settings, bearer_from_headers
 from .db import IndexDB, rrf
 from .embeddings import make_embedder
-from .llm import make_chat_model
 from .sync import Indexer
 
 log = logging.getLogger("kb.mcp")
@@ -49,7 +47,6 @@ class State:
         self.s = settings
         self.http = httpx.AsyncClient(timeout=30)
         self.embedder = make_embedder(settings)
-        self.chat = make_chat_model(settings)
         self.db = IndexDB(settings.database_url, settings.ts_config,
                           self.embedder.name if self.embedder else None,
                           self.embedder.dim if self.embedder else 1)
@@ -114,11 +111,10 @@ mcp = MCPServer(
         "open pages with read_page, and cite with the <cite src q> protocol "
         "(prompt: citation_protocol). Every content block carries a `src` handle "
         "such as p12#bkmrk-backup-steps; cite that handle and quote the block word for word. "
-        "Use kb_answer for a ready answer with checked citations, or write your own answer "
-        "and pass it to kb_cite to check and number the citations. "
+        "Write your answer and pass it to kb_cite to check and number the citations. "
         "To change a page, read it, then call edit_page (block ops) or replace_page with the "
         "revision you read; the person confirms the change in their chat app before it is saved. "
-        "Pass the person's reason in their words. undo_change reverts one of your saved changes."),
+        "undo_change reverts one of your saved changes."),
 )
 
 
@@ -427,42 +423,6 @@ async def kb_cite(answer: str, ctx: Context) -> CallToolResult:
     return result(text, d)
 
 
-@mcp.tool(description=(
-    "Answer a question from the knowledge base with checked citations. If the server has an "
-    "answer model configured, returns the answer, numbered citations and rejected quotes. "
-    "Otherwise returns mode=context_only with the sources and the citation rules: write the "
-    "answer yourself and pass it to kb_cite."))
-async def kb_answer(
-    question: str,
-    ctx: Context,
-    top_k: Annotated[int, Field(ge=1, le=20)] = 8,
-    book_id: int | None = None,
-) -> CallToolResult:
-    cred = caller(ctx)
-    s = st()
-    results = await _search(cred, question, top_k, book_id)
-    sources = _sources_text(results)
-    if not results:
-        return result("The knowledge base has nothing on this question.",
-                      {"mode": "no_sources", "question": question, "answer": None, "citations": []})
-    if s.chat is None:
-        text = (f"{citations.PROTOCOL}\n\nWhen your answer is ready, call kb_cite with it.\n\n"
-                f"Question: {question}\n\nSources:\n{sources}")
-        return result(text, {"mode": "context_only", "question": question,
-                             "instructions": citations.PROTOCOL, "sources": results})
-    user = f"Question: {question}\n\nSources:\n{sources}"
-    try:
-        raw = await s.chat.complete(citations.PROTOCOL, user)
-    except Exception as e:
-        raise ToolError(f"answer_model_error: {e}")
-    res = await _cite(s.bs(cred), raw)
-    d = res.as_dict()
-    text = d["text"] + ("\n\nReferences:\n" + d["references_markdown"] if res.citations else "")
-    return result(text, {"mode": "answered", "question": question, "model": s.chat.model,
-                         "answer": d["text"], "citations": d["citations"], "rejected": d["rejected"],
-                         "raw_answer": raw})
-
-
 # ---- HTTP routes ---------------------------------------------------------------
 @mcp.custom_route("/healthz", methods=["GET"])
 async def healthz(request: Request):
@@ -471,8 +431,7 @@ async def healthz(request: Request):
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=503)
     return JSONResponse({"ok": True, **stats,
-                         "embedding": st().embedder.name if st().embedder else None,
-                         "answer_model": st().chat.model if st().chat else None})
+                         "embedding": st().embedder.name if st().embedder else None})
 
 
 @mcp.custom_route("/webhook", methods=["POST"])

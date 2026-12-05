@@ -22,7 +22,6 @@ from markdown_it import MarkdownIt
 
 from .blocks import Block, ImageResolver, _is_markdown_safe, _to_markdown
 
-MAX_DELETES = 5
 SHRINK_RATIO = 0.5          # refuse a change that removes more than half the page text
 SHRINK_MIN_CHARS = 200      # ... once the page has at least this much text
 DIFF_SIDE_LINES = 12
@@ -323,7 +322,6 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
     before: dict[int, list[Segment]] = {}
     after: dict[int, list[Segment]] = {}
     touched: set[str] = set()
-    deletes = 0
     diff: list[str] = []
     stats = {"changed": 0, "added": 0, "removed": 0}
 
@@ -350,9 +348,6 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
             raise EditError("readonly_block", f"op {i}: {op.block} is a {b.type} block and cannot be changed here; "
                                               "edit it in BookStack")
         if op.op == "delete":
-            deletes += 1
-            if deletes > MAX_DELETES:
-                raise EditError("too_many_deletes", f"at most {MAX_DELETES} deletes per call")
             replaced[id(seg)] = []
             diff += [f"[delete {label}]", *_side("- ", b.content), ""]
             stats["removed"] += 1
