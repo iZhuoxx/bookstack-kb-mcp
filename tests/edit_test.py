@@ -352,13 +352,14 @@ async def run(mcp_url: str, created: list[int]):
         created.append(mdpage["id"])
         before_md = bs_page(mdpage["id"])["markdown"]
         _, page, _ = await admin.call("read_page", page_id=mdpage["id"])
-        para = block(page, "Alpha text")
+        check("read_page on a Markdown page returns its source", page.get("source", "").startswith("## Alpha")
+              and "blocks" not in page, json.dumps(page)[:300])
         _, d, text = await admin.call("edit_page", page_id=mdpage["id"], base_revision=page["page"]["revision"],
-                                      ops=[{"op": "str_replace", "block": para["id"],
-                                                                  "old": "Alpha text", "new": "Alpha words"}])
+                                      ops=[{"op": "str_replace", "old": "Alpha text", "new": "Alpha words"}])
         raw = bs_page(mdpage["id"])
-        check("Markdown page stays a Markdown page", d.get("status") == "saved" and raw["editor"] == "markdown"
-              and "Alpha words for the markdown edit test." in raw["markdown"], raw.get("markdown", "")[:200])
+        check("Markdown page stays a Markdown page, only the replaced text changes",
+              d.get("status") == "saved" and raw["editor"] == "markdown"
+              and raw["markdown"] == before_md.replace("Alpha text", "Alpha words"), raw.get("markdown", "")[:200])
         _, d, text = await admin.call("undo_change", change_id=d.get("change_id"))
         check("undo on a Markdown page restores the Markdown source", bs_page(mdpage["id"])["markdown"] == before_md, text)
 

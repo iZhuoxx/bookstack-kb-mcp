@@ -28,7 +28,7 @@ from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import citations
+from . import citations, mdsource
 from .blocks import Block, page_blocks
 from .bookstack import BookStack, BookStackError
 from .config import BookStackCredential, Settings, bearer_from_headers
@@ -112,7 +112,7 @@ mcp = MCPServer(
         "(prompt: citation_protocol). Every content block carries a `src` handle "
         "such as p12#bkmrk-backup-steps; cite that handle and quote the block word for word. "
         "Write your answer and pass it to kb_cite to check and number the citations. "
-        "To change a page, read it, then call edit_page (block ops) or replace_page with the "
+        "To change a page, read it, then call edit_page (block ops, or text edits on a Markdown page's source) or replace_page with the "
         "revision you read; the person confirms the change in their chat app before it is saved. "
         "undo_change reverts one of your saved changes."),
 )
@@ -286,20 +286,24 @@ async def load_page(bs: BookStack, page_id: int, with_images: bool = True) -> tu
         "url": bs.page_url(dict(page, book_slug=book_slug)) if book_slug else bs.page_link(page["id"]),
         "link": bs.page_link(page["id"]), "editor": page.get("editor") or "wysiwyg",
         "revision_count": page.get("revision_count"), "updated_at": page.get("updated_at"),
-        "gallery": gallery,
+        "gallery": gallery, "markdown": page.get("markdown") or "",
     }
     return meta, blocks, resolver
 
 
 @mcp.tool(description=(
-    "Read a page as typed blocks. Each block has: id (b1, b2... valid for this revision only), "
-    "src (stable handle to cite), type (heading | md | html | image | drawio | include | media), "
-    "editable, and content. md and heading blocks are Markdown; html blocks are HTML that Markdown "
-    "cannot express (callouts, merged table cells); images appear as ![alt](kb://img/N) - call "
-    "view_image to look at one if you can see images. Pass page_id or a BookStack page url. "
-    "Long pages are cut; use view_range=[first, last] block numbers to read further. To edit, pass "
-    "page.revision as base_revision to edit_page/replace_page; in replace_page keep a block unchanged "
-    "with a line <!-- kb:keep bN -->."))
+    "Read a page. Pass page_id or a BookStack page url. page.editor says how the page is stored and edited.\n"
+    "Block pages (editor wysiwyg): typed blocks. Each block has: id (b1, b2... valid for this revision only), "
+    "src (stable handle to cite), type (heading | md | html | image | drawio | include | media), editable, and "
+    "content. md and heading blocks are Markdown; html blocks are HTML that Markdown cannot express (callouts, "
+    "merged table cells). view_range=[first, last] is block numbers. In replace_page keep a block unchanged "
+    "with a line <!-- kb:keep bN -->.\n"
+    "Markdown pages (editor markdown): the page's own Markdown source, one numbered line each (the number and "
+    "tab are not part of the text). view_range=[first, last] is line numbers. sections lists the headings with "
+    "their line and src to cite. Edit with edit_page str_replace/insert-at-line or replace_page.\n"
+    "Images appear as kb://img/N (call view_image to look at one if you can see images) or kb://ext/N. Long "
+    "pages are cut; continue with next_view_range. To edit, pass page.revision as base_revision to "
+    "edit_page/replace_page."))
 async def read_page(
     ctx: Context,
     page_id: int | None = None,
@@ -318,6 +322,8 @@ async def read_page(
         raise bs_error(e)
     except ValueError as e:
         raise ToolError(str(e))
+    if meta["editor"] == "markdown":
+        return _read_markdown(meta, blocks, view_range)
     total = len(blocks)
     if view_range:
         lo, hi = view_range
@@ -354,6 +360,38 @@ async def read_page(
     if truncated:
         lines.append(f"... truncated: {total} blocks in total, continue with view_range={data['next_view_range']}")
     return result("\n".join(lines).strip(), data)
+
+
+def _read_markdown(meta: dict, blocks: list[Block], view_range: list[int] | None) -> CallToolResult:
+    """read_page for a Markdown-editor page: its source with line numbers."""
+    src = mdsource.view(meta["markdown"], meta["gallery"])
+    lines = src.lines()
+    total = len(lines)
+    lo, hi = (view_range if view_range else [1, total])
+    lo, hi = max(lo, 1), min(hi, total)
+    kept, size = [], 0
+    for ln in lines[lo - 1:hi]:
+        if kept and size + len(ln) + 1 > PAGE_CHAR_LIMIT:
+            break
+        kept.append(ln)
+        size += len(ln) + 1
+    last = lo + len(kept) - 1
+    truncated = last < hi
+    images, external = mdsource.images_on_page(src)
+    page = {k: meta[k] for k in ("id", "name", "url", "link", "editor", "updated_at")}
+    page.update(book=meta["book_name"], chapter=meta["chapter_name"] or None, revision=meta["revision_count"])
+    data = {"page": page, "source": "\n".join(kept), "first_line": lo, "last_line": last,
+            "total_lines": total, "truncated": truncated, "sections": mdsource.sections(src, blocks),
+            "images": images, "external_images": external}
+    if truncated:
+        data["next_view_range"] = [last + 1, min(last + 2000, total)]
+    head = [f"# {page['name']}  (page {page['id']}, rev {page['revision']}, editor markdown)",
+            f"Book: {page['book']}" + (f" > {page['chapter']}" if page["chapter"] else "") + f" | {page['url']}",
+            f"Markdown source, lines {lo}-{last} of {total} (line number, tab, then the line):", ""]
+    text = "\n".join(head) + mdsource.numbered(kept, lo)
+    if truncated:
+        text += f"\n... truncated: {total} lines in total, continue with view_range={data['next_view_range']}"
+    return result(text, data)
 
 
 # ---- view_image --------------------------------------------------------------

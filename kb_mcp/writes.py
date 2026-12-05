@@ -1,4 +1,6 @@
-"""Plan page edits from block operations (edit_page) and whole-page rewrites (replace_page).
+"""Plan block-page edits from block operations (edit_page) and whole-page
+rewrites (replace_page). Markdown-editor pages are edited on their source
+instead; see mdsource.py.
 
 Nothing here talks to BookStack: the server loads the page, calls a planner,
 shows `Plan.diff` to the person, and writes `Plan.html` or `Plan.markdown`
@@ -22,7 +24,7 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup, NavigableString, Tag
 from markdown_it import MarkdownIt
 
-from .blocks import EMBED_TAGS, MEDIA_TAGS, Block, ImageResolver, _is_markdown_safe, _to_markdown, clean_embed
+from .blocks import EMBED_TAGS, MEDIA_TAGS, Block, ImageResolver, clean_embed
 
 DIFF_SIDE_LINES = 12
 DIFF_SIDE_CHARS = 1200
@@ -199,14 +201,6 @@ def _swap_embed(old_html: str, new_embed: str) -> str:
     return str(top)
 
 
-def _strip_ids(html: str) -> str:
-    soup = BeautifulSoup(f"<body>{html}</body>", "lxml")
-    for t in soup.body.find_all(True):
-        if str(t.get("id", "")).startswith("bkmrk-"):
-            del t["id"]
-    return "".join(str(c) for c in soup.body.children)
-
-
 def _set_anchor(html: str, anchor: str) -> str:
     if not anchor:
         return html
@@ -328,35 +322,6 @@ def _looks_html(s: str) -> bool:
     return s.lstrip().startswith("<")
 
 
-def _segment_markdown(seg: Segment) -> str:
-    """Markdown for one segment when the page is written back as Markdown."""
-    if seg.md is not None:
-        return seg.md.strip()
-    if seg.block is None:
-        if not text_of(seg.html) and "<img" not in seg.html:
-            return ""
-        return _strip_ids(seg.html).strip()
-    b = seg.block
-    soup = BeautifulSoup(seg.html, "lxml")
-    el = next((c for c in soup.body.children if isinstance(c, Tag)), None) if soup.body else None
-    if b.type in ("heading", "md") and el is not None and (b.type == "heading" or _is_markdown_safe(el)):
-        for a in el.find_all("a"):
-            if a.find("img") and len(a.contents) == 1:
-                a.unwrap()
-        return _to_markdown(str(el))
-    if b.type == "include":
-        return b.text
-    return _strip_ids(seg.html).strip()
-
-
-def _shown(seg: Segment) -> str:
-    if seg.md is not None:
-        return seg.md.strip()
-    if seg.block is not None:
-        return seg.block.content
-    return text_of(seg.html)
-
-
 def _side(prefix: str, text: str) -> list[str]:
     lines = text.strip().splitlines() or [""]
     out, size = [], 0
@@ -401,12 +366,8 @@ def _cap(text: str) -> str:
 
 
 def _finish(page: dict, segs: list[Segment], diff: str, stats: dict, images: Images) -> Plan:
-    editor = page.get("editor") or "wysiwyg"
+    """A block-page plan (Markdown-editor pages are planned by mdsource)."""
     html = "".join(s.html for s in segs)
-    if editor == "markdown":
-        parts = [_segment_markdown(s) for s in segs]
-        return Plan(page["id"], "markdown", None, "\n\n".join(p for p in parts if p) + "\n",
-                    _cap(diff), stats, images.used_uploads)
     return Plan(page["id"], "wysiwyg", html, None, _cap(diff), stats, images.used_uploads)
 
 
@@ -414,11 +375,12 @@ def _finish(page: dict, segs: list[Segment], diff: str, stats: dict, images: Ima
 @dataclass
 class Op:
     op: str                     # replace | insert | delete | str_replace
-    block: str
+    block: str | None           # block pages: the block id; None on Markdown pages
     position: str = "after"     # insert: after | before the block
     content: str | None = None
     old: str | None = None
     new: str | None = None
+    line: int | None = None     # Markdown pages: insert after this source line
 
 
 async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Images) -> Plan:
@@ -434,6 +396,9 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
     stats = {"changed": 0, "added": 0, "removed": 0}
 
     for i, op in enumerate(ops, 1):
+        if not op.block or op.line is not None:
+            raise EditError("bad_op", f"op {i}: this page is edited by blocks; pass block (an id from read_page), "
+                                      "not line")
         seg = by_block.get(op.block)
         if seg is None or (seg.block is None and op.op != "insert"):
             raise EditError("block_not_found", f"op {i}: no block {op.block} on this revision; read_page again")
@@ -496,9 +461,6 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
         els[0] = _set_anchor(els[0], b.anchor)
         replaced[id(seg)] = [Segment(h, md=(md_src if j == 0 else "") if md_src is not None else None,
                                      new=True) for j, h in enumerate(els)]
-        if md_src is None:   # html/media block: keep its HTML as the Markdown-page source too
-            for s in replaced[id(seg)]:
-                s.md = _strip_ids(s.html)
         diff += [f"[change {label}]", *_block_diff(b.content, content), ""]
         stats["changed"] += 1
 

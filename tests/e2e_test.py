@@ -122,7 +122,9 @@ async def main(mcp_url: str, with_webhook: bool):
 
         _, d, _ = await admin.call("read_page", url=f"{BOOKSTACK}/books/engineering-standards/page/tag-naming-convention")
         check("read_page by url (Markdown editor page)", d["page"]["id"] == 11 and d["page"]["editor"] == "markdown", json.dumps(d["page"]))
-        check("Markdown page: table is an md block", any(b["type"] == "md" and b["content"].startswith("| Tag") for b in d["blocks"]))
+        check("Markdown page: read as its source, table lines as written",
+              "blocks" not in d and any(ln.startswith("| Tag") for ln in d.get("source", "").split("\n")),
+              d.get("source", "")[:200])
 
         _, d, _ = await admin.call("read_page", page_id=10)
         t10 = {b["type"]: b for b in d["blocks"]}

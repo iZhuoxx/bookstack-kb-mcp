@@ -11,6 +11,10 @@ This file walks each tool through the cases a person would actually hit:
                  box is open, closing the box, limits and bad input
   replace_page   restructure with keeps, new image, html block kept, decline,
                  bad keep markers, Markdown page, long change shortened in the box
+  Markdown pages source shown with line numbers, str_replace and insert at a
+                 line, untouched lines byte for byte (callouts, <details>,
+                 draw.io, includes, * and 1) lists, hard wraps), images,
+                 safety checks, replace, undo
   create_page    in a chapter, with an existing gallery image, decline,
                  book/chapter mistakes, empty content, found by search at once
   upload_image   formats, wrong type, too big, other person's staged image,
@@ -165,6 +169,7 @@ async def run(mcp_url: str, pages: Pages):
         await edit_page_cases(a, asker, pages)
         await media_cases(a, asker, pages)
         await replace_page_cases(a, asker, pages)
+        await markdown_page_cases(a, asker, pages)
         await create_page_cases(a, asker, pages)
         await upload_cases(a, asker, pages, mcp_url)
         await undo_and_history_cases(a, asker, pages, mcp_url)
@@ -488,16 +493,161 @@ async def replace_page_cases(a: Agent, asker: Asker, pages: Pages):
     # Markdown page: replace keeps it a Markdown page
     md = "## One\n\nFirst section text for the markdown replace test.\n\n## Two\n\n- a\n- b\n"
     mid = pages.make("md replace", markdown=md, book_id=2)
-    mp = await read(a, mid)
-    content = (f"<!-- kb:keep {mp['blocks'][2]['id']} -->\n\n<!-- kb:keep {mp['blocks'][3]['id']} -->\n\n"
-               "## One\n\nFirst section text for the markdown replace test, now moved below.\n")
+    _, mp, _ = await a.call("read_page", page_id=mid)
+    content = "## Two\n\n- a\n- b\n\n## One\n\nFirst section text for the markdown replace test, now moved below.\n"
     r, d, text = await a.call("replace_page", page_id=mid, base_revision=mp["page"]["revision"],
                               content=content)
     raw = bs_page(mid)
-    check("replace_page on a Markdown page: still Markdown, new order",
-          d.get("status") == "saved" and raw["editor"] == "markdown" and raw["markdown"].startswith("## Two"),
+    check("replace_page on a Markdown page: the new source is stored as sent",
+          d.get("status") == "saved" and raw["editor"] == "markdown" and raw["markdown"] == content.rstrip("\n"),
           raw.get("markdown", "")[:200])
     return replace_change
+
+
+# ---------------------------------------------------------------- Markdown pages
+def mixed_markdown(include_page: int, drawio_id: int) -> str:
+    return (
+        "## Setup\n\n"
+        "* first item\n* second item\n\n"
+        "Some **bold** text with a\nhard wrapped line.\n\n"
+        '<p class="callout warning">Do not power off during backup.</p>\n\n'
+        "<details><summary>More</summary>\n\nHidden text.\n\n</details>\n\n"
+        f'<div drawio-diagram="{drawio_id}"><img src="/uploads/images/drawio/2026-12/drawing-{drawio_id}.png"></div>\n\n'
+        f"{{{{@{include_page}}}}}\n\n"
+        '<iframe src="https://www.youtube.com/embed/abc" width="560" height="315"></iframe>\n\n'
+        "1) step one\n2) step two\n\n"
+        "## Notes\n\n"
+        "| Key | Value |\n|-----|-------|\n| a   | 1     |\n\n"
+        "Last paragraph.\n")
+
+
+async def markdown_page_cases(a: Agent, asker: Asker, pages: Pages):
+    other = pages.make("md include target")
+    sent = mixed_markdown(other, 9001)
+    pid = pages.make("md mixed", markdown=sent, book_id=2)
+    md = bs_page(pid)["markdown"]
+    check("BookStack stores the mixed Markdown as sent (it trims the final newline)",
+          md == sent.rstrip("\n"), repr(md[-100:]))
+
+    _, p, text = await a.call("read_page", page_id=pid)
+    lines = p.get("source", "").split("\n")
+    check("read_page: Markdown page comes back as source, not blocks",
+          p["page"]["editor"] == "markdown" and "blocks" not in p and p.get("total_lines") == len(md.split("\n")),
+          json.dumps(p)[:300])
+    check("read_page: numbered lines in the text", "   1\t## Setup" in text and "\t* first item" in text, text[:300])
+    check("read_page: raw HTML, * and 1) lists shown exactly as written",
+          '<p class="callout warning">Do not power off during backup.</p>' in lines and "1) step one" in lines
+          and "* second item" in lines, p.get("source", "")[:400])
+    check("read_page: sections give heading lines and citation handles",
+          [s_["heading"] for s_ in p.get("sections", [])] == ["## Setup", "## Notes"]
+          and all(s_.get("src", "").startswith(f"p{pid}#bkmrk-") for s_ in p["sections"]), json.dumps(p.get("sections")))
+    _, part, _ = await a.call("read_page", page_id=pid, view_range=[3, 4])
+    check("read_page view_range reads lines", part.get("source") == "* first item\n* second item"
+          and part.get("first_line") == 3, json.dumps(part)[:200])
+    rev = p["page"]["revision"]
+
+    # str_replace: one line changes, the rest is byte for byte
+    r, d, text = await a.call("edit_page", page_id=pid, base_revision=rev,
+                              ops=[{"op": "str_replace", "old": "Last paragraph.", "new": "Final paragraph."}])
+    after = bs_page(pid)
+    check("str_replace on a Markdown page: stored source differs only in that text",
+          d.get("status") == "saved" and after["markdown"] == md.replace("Last paragraph.", "Final paragraph."),
+          repr(after.get("markdown", "")[-200:]))
+    check("confirmation box shows a source line diff",
+          "- Last paragraph." in asker.messages[-1] and "+ Final paragraph." in asker.messages[-1]
+          and "… line" in asker.messages[-1], asker.messages[-1])
+    html = after["html"]
+    check("BookStack still renders the callout, details, table and embed",
+          'class="callout warning"' in html and "<details" in html and "<table" in html
+          and "youtube.com/embed/abc" in html, html[:400])
+    first = d
+
+    # insert after a line, then a second op using the new numbering
+    cur = md.replace("Last paragraph.", "Final paragraph.")
+    r, d, text = await a.call("edit_page", page_id=pid, base_revision=after["revision_count"], ops=[
+        {"op": "insert", "line": 4, "content": "* third item"},
+        {"op": "str_replace", "old": "2) step two", "new": "2) step two\n3) step three"}])
+    cur = cur.replace("* second item\n", "* second item\n* third item\n").replace("2) step two\n", "2) step two\n3) step three\n")
+    after = bs_page(pid)
+    check("insert at a line + str_replace in one call: exact result",
+          d.get("status") == "saved" and after["markdown"] == cur, repr(after.get("markdown", "")[:300]))
+
+    # images: staged upload and a gallery image
+    _, up, _ = await a.call("upload_image", image=image_b64("PNG"), mime_type="image/png", name="md-shot", alt="Shot")
+    total = len(cur.split("\n"))
+    r, d, text = await a.call("edit_page", page_id=pid, base_revision=after["revision_count"],
+                              ops=[{"op": "insert", "line": total, "content": f"\n![Shot]({up['ref']})"}])
+    after = bs_page(pid)
+    m = after["markdown"]
+    check("staged image: uploaded and its real address written into the source",
+          d.get("status") == "saved" and "kb://" not in m and "/uploads/images/gallery/" in m.split("\n")[-1]
+          and m.startswith(cur), repr(m[-200:]))
+    _, p2, _ = await a.call("read_page", page_id=pid)
+    check("read_page shows the new image as kb://img/N", any(i["ref"] in p2["source"] for i in p2["images"])
+          and "![Shot](kb://img/" in p2["source"], json.dumps(p2.get("images")))
+    cur = m
+    rev = after["revision_count"]
+
+    # refused changes: nothing is asked, nothing written
+    n_asked = len(asker.messages)
+    refused = [
+        ("embed_not_allowed", "iframe from a host off the list",
+         [{"op": "insert", "line": 2, "content": '<iframe src="https://evil.example.net/x"></iframe>'}]),
+        ("unsafe_html", "a <script>", [{"op": "insert", "line": 2, "content": "<script>alert(1)</script>"}]),
+        ("unsafe_html", "an event handler", [{"op": "str_replace", "old": "<details>", "new": '<details ontoggle="x()">'}]),
+        ("readonly_block", "removing the draw.io diagram",
+         [{"op": "str_replace", "old": '<div drawio-diagram="9001">', "new": "<div>"}]),
+        ("readonly_block", "changing the include", [{"op": "str_replace", "old": f"{{{{@{other}}}}}", "new": "{{@1}}"}]),
+        ("unknown_image", "an image from outside BookStack",
+         [{"op": "insert", "line": 2, "content": "![x](https://example.org/a.png)"}]),
+        ("multiple_matches", "old text found twice", [{"op": "str_replace", "old": "item", "new": "x"}]),
+        ("no_match", "old text not there", [{"op": "str_replace", "old": "No such text", "new": "x"}]),
+        ("bad_op", "a block id on a Markdown page", [{"op": "str_replace", "block": "b2", "old": "Setup", "new": "x"}]),
+        ("bad_op", "insert past the end", [{"op": "insert", "line": 999, "content": "x"}]),
+    ]
+    for code, name, ops in refused:
+        r, _, text = await a.call("edit_page", page_id=pid, base_revision=rev, ops=ops)
+        check(f"Markdown page refuses {name} -> {code}", err(r, text, code), text)
+    check("refused Markdown edits ask nothing and write nothing",
+          len(asker.messages) == n_asked and bs_page(pid)["revision_count"] == rev and bs_page(pid)["markdown"] == cur)
+    r, _, text = await a.call("edit_page", page_id=pid, base_revision=rev - 1,
+                              ops=[{"op": "str_replace", "old": "Final paragraph.", "new": "Stale."}])
+    check("stale revision on a Markdown page -> revision_conflict", err(r, text, "revision_conflict"), text)
+
+    # declined: nothing written
+    asker.answer = "decline"
+    r, d, text = await a.call("edit_page", page_id=pid, base_revision=rev,
+                              ops=[{"op": "str_replace", "old": "Final paragraph.", "new": "Declined."}])
+    asker.answer = "accept"
+    check("declined Markdown edit writes nothing", d.get("status") == "declined" and bs_page(pid)["markdown"] == cur, text)
+
+    # replace_page with the whole source
+    new_src = cur.replace("## Notes", "## Remarks").replace("* first item\n", "")
+    r, d, text = await a.call("replace_page", page_id=pid, base_revision=rev, content=new_src)
+    after = bs_page(pid)
+    check("replace_page on a mixed Markdown page stores the source as sent",
+          d.get("status") == "saved" and after["markdown"] == new_src, repr(after.get("markdown", "")[:200]))
+    r, _, text = await a.call("replace_page", page_id=pid, base_revision=after["revision_count"],
+                              content=new_src.replace(f"{{{{@{other}}}}}\n\n", ""))
+    check("replace_page dropping the include -> readonly_block", err(r, text, "readonly_block"), text)
+
+    # undo walks back exactly
+    r, u, text = await a.call("undo_change", change_id=d.get("change_id"))
+    check("undo a Markdown replace: source back byte for byte", u.get("status") == "undone"
+          and bs_page(pid)["markdown"] == cur, text)
+    _, h, _ = await a.call("kb_page_history", page_id=pid)
+    check("history lists the Markdown page changes",
+          {c["change_id"] for c in h["changes"]} >= {first.get("change_id"), d.get("change_id")}, json.dumps(h)[:300])
+
+    # Windows line ends survive an edit
+    cid = pages.make("md crlf", markdown="* a\r\n* b\r\n\r\n1) c\r\n", book_id=2)
+    raw = bs_page(cid)
+    crlf = raw["markdown"]
+    r, d, text = await a.call("edit_page", page_id=cid, base_revision=raw["revision_count"],
+                              ops=[{"op": "str_replace", "old": "* b", "new": "* bee"}])
+    check("\\r\\n line ends kept on a Markdown page",
+          "\r\n" in crlf and d.get("status") == "saved" and bs_page(cid)["markdown"] == crlf.replace("* b", "* bee"),
+          repr(bs_page(cid)["markdown"]))
 
 
 # ---------------------------------------------------------------- create_page

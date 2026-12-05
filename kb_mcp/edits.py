@@ -30,7 +30,7 @@ from mcp_types import CallToolResult
 from mcp_types.version import is_version_at_least
 from pydantic import BaseModel, Field
 
-from . import writes
+from . import mdsource, writes
 from .blocks import page_blocks
 from .bookstack import BookStack, BookStackError
 from .config import BookStackCredential
@@ -264,26 +264,38 @@ def _log_fields(row: dict) -> dict:
 # ---- edit_page ---------------------------------------------------------------------
 class EditOp(BaseModel):
     op: Literal["replace", "insert", "delete", "str_replace"] = Field(description=(
-        "replace: new content for the block. insert: new block(s) after/before the block. "
-        "delete: remove the block. str_replace: change one exact piece of text inside the block."))
-    block: str = Field(pattern=r"^b\d+$", description="Block id from read_page, e.g. b7.")
-    position: Literal["after", "before"] = Field("after", description="insert only.")
+        "Block pages: replace (new content for the block), insert (new block(s) after/before the block), "
+        "delete (remove the block) or str_replace (one exact piece of text inside the block). "
+        "Markdown pages: str_replace (exact text of the source, unique in it; new \"\" removes it) or "
+        "insert (lines after source line `line`)."))
+    block: str | None = Field(None, pattern=r"^b\d+$", description=(
+        "Block pages only: block id from read_page, e.g. b7. Leave out on Markdown pages."))
+    line: int | None = Field(None, ge=0, description=(
+        "Markdown pages, insert only: insert after this source line from read_page (0 = top of the page)."))
+    position: Literal["after", "before"] = Field("after", description="Block pages, insert only.")
     content: str | None = Field(None, description=(
-        "replace/insert. Markdown, or HTML for an html block (keep its HTML layout). "
+        "replace/insert. Block pages: Markdown, or HTML for an html block (keep its HTML layout). "
+        "Markdown pages: the source lines to insert, as they should appear. "
         "Images: ![alt](kb://img/N) for existing ones, kb://upload/... from upload_image for new ones."))
-    old: str | None = Field(None, description="str_replace: exact text from the block's content, unique in it.")
+    old: str | None = Field(None, description=(
+        "str_replace: exact text, unique in the block (block pages) or in the whole source (Markdown pages); "
+        "copy it without read_page's line numbers."))
     new: str | None = Field(None, description="str_replace: what replaces it.")
 
 
 def _ops(ops: list[EditOp]) -> list[writes.Op]:
-    return [writes.Op(o.op, o.block, o.position, o.content, o.old, o.new) for o in ops]
+    return [writes.Op(o.op, o.block, o.position, o.content, o.old, o.new, o.line) for o in ops]
 
 
 async def _plan_edit(w: Who, page_id: int, ops: list[EditOp]):
     bs = st().bs(w.cred)
     page, meta, blocks, resolver = await _load(bs, page_id)
     images = await _images(bs, meta, resolver, page.get("raw_html", ""), w)
-    plan = await writes.plan_edit(page, blocks, _ops(ops), images)
+    if meta["editor"] == "markdown":
+        src = mdsource.view(page.get("markdown") or "", meta["gallery"])
+        plan = await mdsource.plan_edit(page, src, _ops(ops), images)
+    else:
+        plan = await writes.plan_edit(page, blocks, _ops(ops), images)
     return bs, page, meta, plan
 
 
@@ -298,13 +310,18 @@ async def confirm_edit(page_id: int, base_revision: int, ops: list[EditOp], ctx:
 
 
 @mcp.tool(description=(
-    "Change a knowledge base page by blocks. Read the page with read_page first and pass its revision as "
-    "base_revision. ops refer to block ids (b1, b2...) of that revision: replace, insert (after/before), "
-    "delete or str_replace (exact, unique text inside one block). md and heading blocks "
-    "take Markdown; html blocks take HTML; media blocks take one <iframe>, <video> or <audio> element whose "
-    "source is on the server's allowed list (ALLOWED_IFRAME_SOURCES, as in BookStack). To add a video or "
-    "iframe, insert that element alone on its own line (same allowed list). Read-only blocks "
-    "(drawio, include) cannot be changed. "
+    "Change a knowledge base page. Read the page with read_page first and pass its revision as base_revision. "
+    "Block pages (editor wysiwyg): ops refer to block ids (b1, b2...) of that revision: replace, insert "
+    "(after/before), delete or str_replace (exact, unique text inside one block). md and heading blocks take "
+    "Markdown; html blocks take HTML; media blocks take one <iframe>, <video> or <audio> element whose source is "
+    "on the server's allowed list (ALLOWED_IFRAME_SOURCES, as in BookStack). To add a video or iframe, insert "
+    "that element alone on its own line (same allowed list). Read-only blocks (drawio, include) cannot be changed.\n"
+    "Markdown pages (editor markdown): read_page shows the Markdown source with line numbers, and ops edit that "
+    "source like a text editor: str_replace (old: exact text, unique in the source; new \"\" removes it) or "
+    "insert (content goes after source line `line`; 0 = top). No block ids. Ops apply in order, and line numbers "
+    "count the source as left by the ops before. Lines you do not touch are kept exactly. Raw HTML in the source "
+    "is fine, but new scripts, styles, event handlers, embeds from sources off the allowed list and images from "
+    "outside BookStack are refused, and draw.io diagrams and {{@...}} includes must stay unchanged.\n"
     "The person is shown the change and must agree in their chat app before anything is written; if they "
     "decline, status is declined and nothing changed. Returns change_id for undo_change."))
 async def edit_page(
@@ -331,7 +348,11 @@ async def _plan_replace(w: Who, page_id: int, content: str):
     bs = st().bs(w.cred)
     page, meta, blocks, resolver = await _load(bs, page_id)
     images = await _images(bs, meta, resolver, page.get("raw_html", ""), w)
-    plan = await writes.plan_replace(page, blocks, content, images)
+    if meta["editor"] == "markdown":
+        src = mdsource.view(page.get("markdown") or "", meta["gallery"])
+        plan = await mdsource.plan_replace(page, src, content, images)
+    else:
+        plan = await writes.plan_replace(page, blocks, content, images)
     return bs, page, meta, plan
 
 
@@ -346,11 +367,14 @@ async def confirm_replace(page_id: int, base_revision: int, content: str, ctx: C
 
 
 @mcp.tool(description=(
-    "Rewrite a whole page (for restructuring; prefer edit_page for local changes). content is the full new "
-    "page in Markdown. Keep a block unchanged, including every read-only block, with a line "
-    "<!-- kb:keep bN --> where it should go; a media block left out is deleted (change one with edit_page). A new <iframe>, <video> or <audio> "
-    "element alone on its own line becomes a media block if its source is on the allowed list. Pass the revision you read as base_revision. The person must "
-    "agree in their chat app before anything is written."))
+    "Rewrite a whole page (for restructuring; prefer edit_page for local changes). Pass the revision you read "
+    "as base_revision. The person must agree in their chat app before anything is written.\n"
+    "Block pages (editor wysiwyg): content is the full new page in Markdown. Keep a block unchanged, including "
+    "every read-only block, with a line <!-- kb:keep bN --> where it should go; a media block left out is "
+    "deleted (change one with edit_page). A new <iframe>, <video> or <audio> element alone on its own line "
+    "becomes a media block if its source is on the allowed list.\n"
+    "Markdown pages (editor markdown): content is the full new Markdown source, without read_page's line "
+    "numbers. The same checks as edit_page apply."))
 async def replace_page(
     page_id: int,
     base_revision: int,
