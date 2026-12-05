@@ -87,6 +87,66 @@ async def main():
     check("Markdown page is written back as Markdown",
           plan.editor == "markdown" and plan.markdown == "## A\n\nText two.\n\n- x\n- y\n", repr(plan.markdown))
 
+    # media blocks: iframe/video/audio can be changed or deleted, only to allowed sources
+    SRC = ["https://*.youtube.com", "https://*.vimeo.com"]
+    ORIGIN = "https://wiki.example.com"
+    media_page = {"id": 3, "editor": "wysiwyg", "raw_html": (
+        '<p id="bkmrk-t">Training video for the new line, with some words so the page has text in it.</p>\n'
+        '<p id="bkmrk-v"><iframe src="https://www.youtube.com/embed/old" width="560" height="315" '
+        'onload="x()" allowfullscreen></iframe></p>\n'
+        '<video id="bkmrk-w" controls><source src="/attachments/7" type="video/mp4"></video>\n'
+        '<p id="bkmrk-o"><object data="https://example.com/x.swf"></object></p>\n')}
+    mb, _ = page_blocks(media_page, [])
+    kinds = [(b.type, b.editable) for b in mb]
+    check("iframe and video are editable media blocks; object stays read-only",
+          kinds[1:] == [("media", True), ("media", True), ("media", False)], str(kinds))
+    check("media block shows its cleaned embed HTML",
+          mb[1].content == '<iframe allowfullscreen="" height="315" src="https://www.youtube.com/embed/old" '
+                           'width="560"></iframe>', mb[1].content)
+
+    async def media(op):
+        return await writes.plan_edit(media_page, mb, [op], images(media_page), SRC, ORIGIN)
+
+    plan = await media(writes.Op("str_replace", "b2", old="embed/old", new="embed/new"))
+    check("media str_replace: new address, wrapper and anchor kept",
+          '<p id="bkmrk-v"><iframe allowfullscreen="" height="315" src="https://www.youtube.com/embed/new"'
+          in plan.html, plan.html)
+    check("media diff shows the old and new embed", "[change b2 · media]" in plan.diff
+          and 'src="https://www.youtube.com/embed/old"' in plan.diff.split("\n+")[0]
+          and '+ <iframe allowfullscreen="" height="315" src="https://www.youtube.com/embed/new"' in plan.diff,
+          plan.diff)
+    plan = await media(writes.Op("replace", "b2", content='<iframe src="https://player.vimeo.com/video/9" '
+                                                          'onload="steal()" style="x" srcdoc="<b>">x</iframe>'))
+    check("media replace: allowed host saved, handlers/style/srcdoc dropped",
+          'src="https://player.vimeo.com/video/9"' in plan.html and "onload" not in plan.html
+          and "srcdoc" not in plan.html and "style" not in plan.html, plan.html)
+    plan = await media(writes.Op("replace", "b3", content='<video controls><source src="/attachments/8" '
+                                                          'type="video/mp4"></video>'))
+    check("video on BookStack itself is allowed, anchor kept",
+          '<video controls="" id="bkmrk-w"><source src="/attachments/8"' in plan.html, plan.html)
+    plan = await media(writes.Op("delete", "b2"))
+    check("media block can be deleted", "iframe" not in plan.html and "[delete b2 · media]" in plan.diff, plan.diff)
+    for name, html in (("host not on the list", '<iframe src="https://evil.example.net/x"></iframe>'),
+                       ("bare host when only *.youtube.com is allowed", '<iframe src="https://youtube.com/x"></iframe>'),
+                       ("lookalike host", '<iframe src="https://www.youtube.com.evil.net/x"></iframe>'),
+                       ("plain http", '<iframe src="http://www.youtube.com/embed/x"></iframe>'),
+                       ("scheme-relative other host", '<iframe src="//evil.example.net/x"></iframe>'),
+                       ("javascript: address", '<iframe src="javascript:alert(1)"></iframe>'),
+                       ("video source elsewhere", '<video><source src="https://evil.example.net/v.mp4"></video>'),
+                       ("poster elsewhere", '<video src="/attachments/8" poster="https://evil.example.net/p.png"></video>')):
+        check(f"media replace refused: {name}", await expect_error("embed_not_allowed", media(
+            writes.Op("replace", "b2", content=html))))
+    for name, html in (("text instead of an embed", "Just text"),
+                       ("two embeds", '<iframe src="https://www.youtube.com/a"></iframe>'
+                                      '<iframe src="https://www.youtube.com/b"></iframe>'),
+                       ("an embed tag", '<embed src="https://www.youtube.com/a">'),
+                       ("no src", "<iframe></iframe>")):
+        check(f"media replace refused: {name}", await expect_error("format_mismatch", media(
+            writes.Op("replace", "b2", content=html))))
+    check("object embeds stay read-only", await expect_error("readonly_block", media(writes.Op("delete", "b4"))))
+    check("source list '*' allows any https host",
+          writes.source_allowed("https://any.example.org/v", ["*"]))
+
     print(f"\n{len(passed)} passed, {len(failed)} failed")
     if failed:
         sys.exit(1)

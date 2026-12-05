@@ -9,7 +9,7 @@ becomes one block with a stable `src` handle (p{page}#{anchor}) and a type:
   image    a paragraph holding only an image, shown as ![alt](kb://img/N)
   drawio   a draw.io diagram (read-only)
   include  a {{@id#anchor}} page include (read-only)
-  media    video / iframe embeds (read-only)
+  media    an iframe / video / audio embed, shown as its cleaned HTML
 """
 from __future__ import annotations
 
@@ -23,6 +23,15 @@ from markdownify import MarkdownConverter
 
 HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 MEDIA_TAGS = {"iframe", "video", "audio", "embed", "object"}
+EMBED_TAGS = {"iframe", "video", "audio"}           # media an edit may write
+# attributes an embed keeps; everything else (event handlers, styles, srcdoc...) is dropped
+EMBED_ATTRS = {
+    "iframe": {"src", "width", "height", "title", "allow", "allowfullscreen", "frameborder", "loading",
+               "referrerpolicy"},
+    "video": {"src", "width", "height", "controls", "poster", "preload", "loop", "muted", "playsinline"},
+    "audio": {"src", "controls", "preload", "loop", "muted"},
+    "source": {"src", "type"},
+}
 # tags Markdown (CommonMark + GFM tables) can represent
 MD_TAGS = {"p", "br", "strong", "b", "em", "i", "code", "pre", "a", "img", "ul", "ol", "li",
            "blockquote", "hr", "table", "thead", "tbody", "tr", "th", "td", "del", "s",
@@ -138,6 +147,23 @@ def _only_image(el: Tag) -> Tag | None:
     return imgs[0]
 
 
+def clean_embed(el: Tag) -> str:
+    """An iframe/video/audio element as HTML with only the EMBED_ATTRS attributes
+    and <source> children: what the model reads and edits for a media block."""
+    soup = BeautifulSoup("", "lxml")
+    out = soup.new_tag(el.name)
+    for a in sorted(EMBED_ATTRS[el.name] & set(el.attrs)):
+        v = el.attrs[a]
+        out[a] = " ".join(v) if isinstance(v, list) else v
+    if el.name in ("video", "audio"):
+        for s in el.find_all("source"):
+            src = soup.new_tag("source")
+            for a in sorted(EMBED_ATTRS["source"] & set(s.attrs)):
+                src[a] = s.attrs[a]
+            out.append(src)
+    return str(out)
+
+
 def page_blocks(page: dict, gallery: list[dict] | None = None) -> tuple[list[Block], ImageResolver]:
     """page = JSON from GET /api/pages/{id}. Uses raw_html: `html` has
     {{@ }} includes already expanded, which would duplicate other pages."""
@@ -171,8 +197,11 @@ def page_blocks(page: dict, gallery: list[dict] | None = None) -> tuple[list[Blo
             continue
         if el.name in MEDIA_TAGS or el.find(list(MEDIA_TAGS)):
             m = el if el.name in MEDIA_TAGS else el.find(list(MEDIA_TAGS))
-            add("media", False, f"[embedded {m.name}: {m.get('src') or m.get('data') or ''}]",
-                text or f"embedded {m.name}")
+            if m.name in EMBED_TAGS:
+                add("media", True, clean_embed(m), text or f"embedded {m.name}")
+            else:   # <embed>/<object>: plugin content, never written by an edit
+                add("media", False, f"[embedded {m.name}: {m.get('src') or m.get('data') or ''}]",
+                    text or f"embedded {m.name}")
             continue
         if INCLUDE_RE.search(text) and INCLUDE_RE.sub("", text).strip() == "":
             add("include", False, text)

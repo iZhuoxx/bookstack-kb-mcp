@@ -25,8 +25,8 @@ docker-compose.testbed.yml  local testing: BookStack + MariaDB
 testbed/seed.py             fills the test BookStack with sample content, accounts, a restricted book and a webhook
 tests/e2e_test.py           end-to-end tests of the read tools (38 checks)
 tests/edit_test.py          end-to-end tests of the edit tools (50 checks; creates its own pages and removes them)
-tests/writes_test.py        offline tests of the edit planner (13 checks; no BookStack needed)
-tests/scenarios_test.py     use cases for every write tool (82 checks; creates its own pages and removes them)
+tests/writes_test.py        offline tests of the edit planner (34 checks; no BookStack needed)
+tests/scenarios_test.py     use cases for every write tool (93 checks; creates its own pages and removes them)
 ```
 
 ## MCP tools
@@ -45,8 +45,8 @@ Edit tools:
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| edit_page | page_id, base_revision, ops[] | Block edits: replace / insert (after\|before) / delete / str_replace (a text that occurs exactly once in the block). md and heading blocks take Markdown; html blocks take HTML |
-| replace_page | page_id, base_revision, content | Rewrite the whole page in Markdown. Unchanged blocks are kept with a `<!-- kb:keep bN -->` line; read-only blocks must be kept this way |
+| edit_page | page_id, base_revision, ops[] | Block edits: replace / insert (after\|before) / delete / str_replace (a text that occurs exactly once in the block). md and heading blocks take Markdown; html blocks take HTML; media blocks take one `<iframe>`, `<video>` or `<audio>` element whose address is on the allowed list (see below). draw.io and page-include blocks are read-only |
+| replace_page | page_id, base_revision, content | Rewrite the whole page in Markdown. Unchanged blocks are kept with a `<!-- kb:keep bN -->` line; read-only blocks must be kept this way; a media block that is left out is deleted |
 | create_page | book_id or chapter_id, name, markdown, tags? | Create a page (a created page can't be undone with undo_change; delete it in BookStack) |
 | upload_image | image (base64), mime_type, name, alt | Stage an image and get a `kb://upload/…` reference to use in content; it is uploaded to BookStack only when the person accepts the edit that uses it |
 | undo_change | change_id | Undo one of your own saved changes; if the page changed since, returns undo_conflict with a link to the revision history |
@@ -66,7 +66,9 @@ How the confirmation is shown:
 - Clients without elicitation: confirmation_unavailable, nothing written. If the client asks the user before every tool call itself (for example LibreChat's toolApproval), set `"client_approval": true` on its key in keys.json and the server writes without asking again.
 - Employee identity: the `X-KB-User` request header (in LibreChat, `{{LIBRECHAT_USER_EMAIL}}`), otherwise the key's name. It is used only for the change log and for "you can only undo your own changes", never for permissions.
 
-Error codes: revision_conflict, block_not_found, format_mismatch, readonly_block, no_match, multiple_matches, shrink_guard, unknown_image, confirmation_unavailable, not_permitted (the BookStack account can't edit), undo_conflict, change_not_found, cannot_undo_create, bookstack_busy (BookStack API rate limit).
+Error codes: revision_conflict, block_not_found, format_mismatch, readonly_block, embed_not_allowed, no_match, multiple_matches, shrink_guard, unknown_image, confirmation_unavailable, not_permitted (the BookStack account can't edit), undo_conflict, change_not_found, cannot_undo_create, bookstack_busy (BookStack API rate limit).
+
+Media blocks (video and iframe embeds): read_page shows each `<iframe>`, `<video>` or `<audio>` as its cleaned HTML, and edit_page can change or delete it. The new element's `src` (and any `<source>` or `poster` address) must be on `ALLOWED_IFRAME_SOURCES` or on BookStack itself; the default is BookStack's own default (`https://*.draw.io https://*.youtube.com https://*.youtube-nocookie.com https://*.vimeo.com`), and `*.example.com` covers subdomains only, as in BookStack. Anything else returns embed_not_allowed before the person is asked. Only the media attributes the player needs are kept (event handlers, styles and `srcdoc` are dropped). `<embed>` and `<object>` blocks stay read-only.
 
 Permissions: every MCP key is bound to one BookStack account's API token. Search is filtered to the pages that account can see (listed with its own token and cached for 60 seconds); reading pages, viewing images and verifying citations all call BookStack with its token.
 
@@ -94,7 +96,7 @@ python tests/e2e_test.py --webhook
 1. Create a `kb-indexer` account in BookStack whose role has only "view" permission and API access, and can see every book that should be searchable. Create its API token.
 2. Give every agent (or every user) its own BookStack account and token; permissions follow that account. `python -m kb_mcp new-key` generates an MCP key; put the key's sha256 and the token into `config/keys.json` (format in `keys.example.json`). For the edit tools, the account needs "edit" and "upload images" on the books it may change, but not "delete". For clients like LibreChat that ask the user themselves, add `"client_approval": true` to the key.
    BookStack allows 180 API calls per account per minute by default (`API_REQUESTS_PER_MIN`, one site-wide setting). When many people share one AI account this runs out and the tools return bookstack_busy; raise it to fit the number of users before going live.
-3. In `.env`, set `BOOKSTACK_URL`, `BOOKSTACK_PUBLIC_URL`, and the embedding model (putting LiteLLM in front lets any vendor's models use the same OpenAI-compatible API).
+3. In `.env`, set `BOOKSTACK_URL`, `BOOKSTACK_PUBLIC_URL`, and the embedding model (putting LiteLLM in front lets any vendor's models use the same OpenAI-compatible API). If BookStack sets `ALLOWED_IFRAME_SOURCES`, set the same value here.
 4. In BookStack Settings > Webhooks, add a webhook for All events pointing at `http://<kb-mcp internal address>:8080/webhook?secret=<WEBHOOK_SECRET>`.
 5. `docker compose up -d --build`, then `docker compose exec kb-mcp python -m kb_mcp reindex` to build the first index.
 6. Put Nginx (or another reverse proxy) in front for HTTPS, with `proxy_buffering off` so streamed responses aren't held back.
@@ -119,12 +121,13 @@ Other clients (Cursor, the OpenAI Agents SDK, LangChain's MCP adapters, your own
 ```bash
 python tests/e2e_test.py --webhook                 # 38 passed
 python tests/edit_test.py                          # 50 passed
-python tests/writes_test.py                        # 13 passed
-python tests/scenarios_test.py                     # 82 passed
+python tests/writes_test.py                        # 34 passed
+python tests/scenarios_test.py                     # 93 passed
 ```
 
-Use cases (scenarios_test.py, 82 checks), tool by tool:
+Use cases (scenarios_test.py, 93 checks), tool by tool:
 - edit_page: insert before and after a block (two inserts after the same block stay in order); split one paragraph into two (the first keeps the anchor); rename a heading; change a list, one sentence and delete a paragraph in one call (one confirmation, one new revision); replace a callout with new HTML (script and onclick removed, class kept); edit text inside a merged-cell table (colspan kept); reuse the page's own outside image `kb://ext/1` and a gallery image `kb://img/N`; insert a staged image into an existing page (uploaded to that page's gallery); unknown ext/img references and inline base64 images refused; existing tags kept and ai-edited added once; a colleague edits the page while the confirmation is open, so accepting returns revision_conflict and the colleague's text stays; closing the confirmation counts as declined; six deletes in one call are saved together; two ops on one block, blank content, missing content, empty old text, no ops, a malformed block id and an unknown page are all refused without asking; the revision summary reads `[AI] edit · employee`.
+- media blocks: iframes show as editable media blocks with their embed HTML; change a YouTube video by str_replace (anchor kept, BookStack keeps the iframe, the box shows the old and new embed); replace a Vimeo embed (event handler dropped); a host not on the list and plain text are refused without asking; delete a video and undo the delete; undo of an older media edit after later edits returns undo_conflict.
 - replace_page: restructure a page (details moved first; callout, merged table, outside image and paragraph anchors kept; a new photo added); an unknown keep marker or the same block kept twice is refused; keeping every block says the content didn't change; declining writes nothing and doesn't upload the staged image; a very long change is shortened in the confirmation with a note while the page is written in full; a Markdown page stays Markdown.
 - create_page: create in a chapter (right book and chapter; the confirmation shows "book > chapter"); reuse a gallery image; the new page is searchable at once and its history shows create_page and its revision summary reads `[AI] create · employee`; declining creates nothing; both book and chapter, neither, a missing book, empty content and an outside image are refused; an account without create permission is refused.
 - upload_image: PNG, JPEG, GIF, WebP and a data: URL prefix accepted; a type that doesn't match the data, non-image data, over 5 MB and SVG refused; a photo close to 5 MB uploads and goes into the page; another person's staged image can't be used; a declined edit doesn't upload its image, and the same reference works on the next try.

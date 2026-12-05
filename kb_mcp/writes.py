@@ -17,10 +17,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
+from urllib.parse import urljoin, urlparse
+
 from bs4 import BeautifulSoup, NavigableString, Tag
 from markdown_it import MarkdownIt
 
-from .blocks import Block, ImageResolver, _is_markdown_safe, _to_markdown
+from .blocks import EMBED_TAGS, MEDIA_TAGS, Block, ImageResolver, _is_markdown_safe, _to_markdown, clean_embed
 
 SHRINK_RATIO = 0.5          # refuse a change that removes more than half the page text
 SHRINK_MIN_CHARS = 200      # ... once the page has at least this much text
@@ -126,6 +128,73 @@ def sanitize(html: str) -> str:
             elif a == "id" and v.startswith("bkmrk-"):
                 del t.attrs[a]
     return "".join(str(c) for c in soup.body.children)
+
+
+def source_allowed(url: str, sources: list[str]) -> bool:
+    """Is url covered by one of the sources? Same format as BookStack's
+    ALLOWED_IFRAME_SOURCES: "https://*.example.com", "https://video.example.com", "*"."""
+    u = urlparse(url.strip())
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False
+    for src in sources:
+        if src == "*":
+            return True
+        s = urlparse(src if "://" in src else f"{u.scheme}://{src}")
+        host = (s.hostname or "").lower()
+        if s.scheme != u.scheme or not host:
+            continue
+        if s.port and s.port != u.port:
+            continue
+        if host.startswith("*."):
+            if u.hostname.endswith(host[1:]) and u.hostname != host[2:]:
+                return True
+        elif u.hostname == host:
+            return True
+    return False
+
+
+def embed(content: str, sources: list[str], own_origin: str) -> str:
+    """Check and clean the new HTML for a media block: exactly one iframe, video
+    or audio element whose every address is on the allowed list (or on BookStack
+    itself). Returns the cleaned element."""
+    soup = BeautifulSoup(f"<body>{content}</body>", "lxml")
+    if soup.body is None:
+        raise EditError("format_mismatch", "a media block takes one <iframe>, <video> or <audio> element")
+    els = [c for c in soup.body.children if isinstance(c, Tag)]
+    stray = "".join(str(c) for c in soup.body.children if isinstance(c, NavigableString)).strip()
+    if len(els) == 1 and els[0].name in ("p", "div") and not stray:
+        inner = [c for c in els[0].children if isinstance(c, Tag)]
+        if len(inner) == 1 and not els[0].get_text(strip=True):
+            els = inner          # <p><iframe></iframe></p>, the way BookStack stores it
+    if len(els) != 1 or els[0].name not in EMBED_TAGS or stray:
+        found = els[0].name if len(els) == 1 else f"{len(els)} elements"
+        raise EditError("format_mismatch", f"a media block takes exactly one <iframe>, <video> or <audio> "
+                                           f"element, not {found}")
+    el = els[0]
+    addresses = [el.get("src", ""), el.get("poster", "")] + [s.get("src", "") for s in el.find_all("source")]
+    addresses = [a for a in addresses if a]
+    if not addresses:
+        raise EditError("format_mismatch", f"the <{el.name}> has no src")
+    allowed = [*sources, own_origin]
+    for a in addresses:
+        absolute = urljoin(own_origin.rstrip("/") + "/", a.strip())   # handles /path and //host/path
+        if not source_allowed(absolute, allowed):
+            raise EditError("embed_not_allowed", f"{a[:120]} is not an allowed embed source "
+                                                 f"(allowed: {' '.join(sources)} and this BookStack)")
+    return clean_embed(el)
+
+
+def _swap_embed(old_html: str, new_embed: str) -> str:
+    """Put the new embed where the old one was, keeping its wrapper (BookStack
+    stores an iframe inside a <p> that carries the block's anchor)."""
+    soup = BeautifulSoup(f"<body>{old_html}</body>", "lxml")
+    top = next(c for c in soup.body.children if isinstance(c, Tag))
+    old = top if top.name in MEDIA_TAGS else top.find(list(MEDIA_TAGS))
+    new = BeautifulSoup(f"<body>{new_embed}</body>", "lxml").body.find(list(EMBED_TAGS))
+    if old is top:
+        return str(new)
+    old.replace_with(new)
+    return str(top)
 
 
 def _strip_ids(html: str) -> str:
@@ -312,7 +381,8 @@ class Op:
     new: str | None = None
 
 
-async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Images) -> Plan:
+async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Images,
+                    embed_sources: list[str] = (), own_origin: str = "") -> Plan:
     if not ops:
         raise EditError("no_ops", "pass at least one op")
     segs = segments(page, blocks)
@@ -368,7 +438,12 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
             content = op.content
         else:
             raise EditError("bad_op", f"op {i}: unknown op {op.op}")
-        if b.type == "html":
+        if b.type == "media":
+            new_embed = embed(content, list(embed_sources), own_origin)
+            els = [_swap_embed(seg.html, new_embed)]
+            content = new_embed
+            md_src = None
+        elif b.type == "html":
             if not _looks_html(content):
                 raise EditError("format_mismatch", f"op {i}: {op.block} is an html block; send HTML, "
                                                    "not Markdown, so its layout is kept")
@@ -383,7 +458,7 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
         els[0] = _set_anchor(els[0], b.anchor)
         replaced[id(seg)] = [Segment(h, md=(md_src if j == 0 else "") if md_src is not None else None,
                                      new=True) for j, h in enumerate(els)]
-        if md_src is None:   # html block: keep its HTML as the Markdown-page source too
+        if md_src is None:   # html/media block: keep its HTML as the Markdown-page source too
             for s in replaced[id(seg)]:
                 s.md = _strip_ids(s.html)
         diff += [f"[change {label}]", *_block_diff(b.content, content), ""]

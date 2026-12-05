@@ -163,6 +163,7 @@ async def run(mcp_url: str, pages: Pages):
     asker = Asker()
     async with Agent(mcp_url, KEYS["agent-admin"], asker, EMPLOYEE) as a:
         await edit_page_cases(a, asker, pages)
+        await media_cases(a, asker, pages)
         await replace_page_cases(a, asker, pages)
         await create_page_cases(a, asker, pages)
         await upload_cases(a, asker, pages, mcp_url)
@@ -346,6 +347,55 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
               d.get("status") == "saved" and last == f"[AI] edit · {EMPLOYEE}", last)
     except FileNotFoundError:
         print("     (docker not available: skipped the summary check)")
+
+
+# ---------------------------------------------------------------- media blocks
+async def media_cases(a: Agent, asker: Asker, pages: Pages):
+    pid = pages.make("media", html=(
+        f"<p>Training videos for the pump line. {LONG}</p>"
+        '<p><iframe src="https://www.youtube.com/embed/aaaa1111" width="560" height="315" '
+        'allowfullscreen></iframe></p>'
+        f"<p>Second video below. {LONG}</p>"
+        '<p><iframe src="https://player.vimeo.com/video/222" width="640" height="360"></iframe></p>'))
+    p = await read(a, pid)
+    vids = [b for b in p["blocks"] if b["type"] == "media"]
+    check("read_page: iframes are editable media blocks showing their embed HTML",
+          len(vids) == 2 and all(b["editable"] for b in vids)
+          and 'src="https://www.youtube.com/embed/aaaa1111"' in vids[0]["content"], json.dumps(vids))
+    yt, vm = vids
+    r, d, text = await edit(a, pid, [{"op": "str_replace", "block": yt["id"], "old": "aaaa1111", "new": "bbbb2222"}])
+    raw = bs_page(pid)["raw_html"]
+    check("media str_replace: saved to a new YouTube video, BookStack keeps the iframe",
+          d.get("status") == "saved" and "youtube.com/embed/bbbb2222" in raw and "aaaa1111" not in raw, text)
+    check("media box shows the old and new embed",
+          "- <iframe" in asker.messages[-1] and "aaaa1111" in asker.messages[-1]
+          and "+ <iframe" in asker.messages[-1] and "bbbb2222" in asker.messages[-1], asker.messages[-1][:400])
+    yt_change = d.get("change_id")
+    p2 = await read(a, pid)
+    check("media edit keeps the block's anchor", by(p2, lambda b: "bbbb2222" in b["content"])["src"] == yt["src"])
+
+    n0 = len(asker.messages)
+    r, _, text = await edit(a, pid, [{"op": "replace", "block": vm["id"],
+                                      "content": '<iframe src="https://evil.example.net/phish"></iframe>'}])
+    check("media replace to a host not on the list -> embed_not_allowed", err(r, text, "embed_not_allowed"), text)
+    r, _, text = await edit(a, pid, [{"op": "replace", "block": vm["id"], "content": "A plain sentence."}])
+    check("media replace with text -> format_mismatch", err(r, text, "format_mismatch"), text)
+    check("refused media edits never ask the person", len(asker.messages) == n0, str(len(asker.messages) - n0))
+
+    r, d, text = await edit(a, pid, [{"op": "replace", "block": vm["id"], "content":
+                                      '<iframe src="https://player.vimeo.com/video/333" onload="steal()" '
+                                      'width="640" height="360"></iframe>'}])
+    raw = bs_page(pid)["raw_html"]
+    check("media replace: handler dropped, new Vimeo video saved",
+          d.get("status") == "saved" and "vimeo.com/video/333" in raw and "steal" not in raw, text)
+    r, d, text = await edit(a, pid, [{"op": "delete", "block": vm["id"]}])
+    raw = bs_page(pid)["raw_html"]
+    check("media block deleted", d.get("status") == "saved" and "vimeo.com" not in raw, text)
+    r, u, text = await a.call("undo_change", change_id=d.get("change_id"))
+    raw = bs_page(pid)["raw_html"]
+    check("undo brings the deleted video back", u.get("status") == "undone" and "vimeo.com/video/333" in raw, text)
+    r, _, text = await a.call("undo_change", change_id=yt_change)
+    check("undo of an older media edit after later edits -> undo_conflict", err(r, text, "undo_conflict"), text)
 
 
 # ---------------------------------------------------------------- replace_page

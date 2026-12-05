@@ -9,6 +9,9 @@ import re
 from dataclasses import dataclass, field
 
 
+DEFAULT_EMBED_SOURCES = ("https://*.draw.io https://*.youtube.com https://*.youtube-nocookie.com "
+                         "https://*.vimeo.com")
+
 @dataclass(frozen=True)
 class BookStackCredential:
     name: str
@@ -37,6 +40,8 @@ class Settings:
     reconcile_seconds: int = 300
     confirm_minutes: float = 30              # how long an edit waits for the person's answer
     visible_cache_seconds: int = 60
+    # where embedded video/iframe blocks may point; same format and default as BookStack's own setting
+    embed_sources: list[str] = field(default_factory=lambda: DEFAULT_EMBED_SOURCES.split())
     host: str = "0.0.0.0"
     port: int = 8080
     indexer: BookStackCredential | None = None
@@ -59,6 +64,7 @@ class Settings:
             embedding_dim=int(e("EMBEDDING_DIM", "384") or 384),
             reconcile_seconds=int(e("RECONCILE_SECONDS", "300") or 300),
             confirm_minutes=float(e("KB_CONFIRM_MINUTES", "30") or 30),
+            embed_sources=(e("ALLOWED_IFRAME_SOURCES") or DEFAULT_EMBED_SOURCES).split(),
             host=e("KB_HOST", "0.0.0.0"),
             port=int(e("KB_PORT", "8080") or 8080),
         )

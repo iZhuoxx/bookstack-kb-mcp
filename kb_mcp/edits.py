@@ -282,7 +282,7 @@ async def _plan_edit(w: Who, page_id: int, ops: list[EditOp]):
     bs = st().bs(w.cred)
     page, meta, blocks, resolver = await _load(bs, page_id)
     images = await _images(bs, meta, resolver, page.get("raw_html", ""), w)
-    plan = await writes.plan_edit(page, blocks, _ops(ops), images)
+    plan = await writes.plan_edit(page, blocks, _ops(ops), images, st().s.embed_sources, bs.public_url)
     return bs, page, meta, plan
 
 
@@ -300,7 +300,9 @@ async def confirm_edit(page_id: int, base_revision: int, ops: list[EditOp], ctx:
     "Change a knowledge base page by blocks. Read the page with read_page first and pass its revision as "
     "base_revision. ops refer to block ids (b1, b2...) of that revision: replace, insert (after/before), "
     "delete or str_replace (exact, unique text inside one block). md and heading blocks "
-    "take Markdown; html blocks take HTML. Read-only blocks (drawio, include, media) cannot be changed. "
+    "take Markdown; html blocks take HTML; media blocks take one <iframe>, <video> or <audio> element whose "
+    "source is on the server's allowed list (ALLOWED_IFRAME_SOURCES, as in BookStack). Read-only blocks "
+    "(drawio, include) cannot be changed. "
     "The person is shown the change and must agree in their chat app before anything is written; if they "
     "decline, status is declined and nothing changed. Returns change_id for undo_change."))
 async def edit_page(
@@ -344,7 +346,7 @@ async def confirm_replace(page_id: int, base_revision: int, content: str, ctx: C
 @mcp.tool(description=(
     "Rewrite a whole page (for restructuring; prefer edit_page for local changes). content is the full new "
     "page in Markdown. Keep a block unchanged, including every read-only block, with a line "
-    "<!-- kb:keep bN --> where it should go. Pass the revision you read as base_revision. The person must "
+    "<!-- kb:keep bN --> where it should go; a media block left out is deleted (change one with edit_page). Pass the revision you read as base_revision. The person must "
     "agree in their chat app before anything is written. A change that removes more than half of the page "
     "text is refused (shrink_guard)."))
 async def replace_page(
