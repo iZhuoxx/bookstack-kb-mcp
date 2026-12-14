@@ -14,6 +14,7 @@ same numbering read_page uses. All ops in one call refer to the page as read.
 from __future__ import annotations
 
 import difflib
+from collections import Counter
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -111,22 +112,71 @@ def content_hash(text: str) -> str:
 
 
 # ---- safety -----------------------------------------------------------------
-def sanitize(html: str) -> str:
-    """Drop scripts, embeds, event handlers, javascript: links and bkmrk ids
-    from new content (BookStack filters too; this keeps the diff honest)."""
-    soup = BeautifulSoup(f"<body>{html}</body>", "lxml")
-    for t in soup.body.find_all(DROP_TAGS):
-        t.decompose()
+UNSAFE_TAGS = DROP_TAGS - EMBED_TAGS - {"object", "embed"}
+BAD_URL_RE = re.compile(r"\s*(javascript|vbscript|data:text)", re.I)
+# Markdown link targets: markdown-it refuses these itself, but BookStack's renderer is its own
+MD_BAD_LINK_RE = re.compile(r"\]\(\s*<?\s*((?:javascript|vbscript|data:text)[^)\s>]*)", re.I)
+
+
+def soup_of(html: str) -> BeautifulSoup:
+    return BeautifulSoup(f"<body>{html}</body>", "lxml")
+
+
+def unsafe_parts(soup: BeautifulSoup, markdown: str = "") -> Counter:
+    """Everything in the HTML (and Markdown link targets) that may not be written:
+    scripts, styles, forms and the like, event handlers, srcdoc and javascript: addresses."""
+    found: Counter = Counter((f"a {m.group(1).split(':')[0].lower()}: address", m.group(1))
+                             for m in MD_BAD_LINK_RE.finditer(markdown))
     for t in soup.body.find_all(True):
-        for a in list(t.attrs):
-            v = t.attrs[a]
+        if t.name in UNSAFE_TAGS:
+            found[(f"a <{t.name}> element", str(t))] += 1
+        for a, v in t.attrs.items():
             v = " ".join(v) if isinstance(v, list) else str(v)
-            if a.lower().startswith("on") or a.lower() in ("style",) and "expression" in v.lower():
-                del t.attrs[a]
-            elif a.lower() in URL_ATTRS and re.match(r"\s*(javascript|vbscript|data:text)", v, re.I):
-                del t.attrs[a]
-            elif a == "id" and v.startswith("bkmrk-"):
-                del t.attrs[a]
+            a = a.lower()
+            if a.startswith("on") or a == "srcdoc":
+                found[(f"a {a} attribute on <{t.name}>", v)] += 1
+            elif a in URL_ATTRS and BAD_URL_RE.match(v):
+                found[(f"a {v.split(':')[0].strip().lower()}: address", v)] += 1
+    return found
+
+
+def embed_addresses(soup: BeautifulSoup) -> list[str]:
+    out = []
+    for el in soup.body.find_all(list(EMBED_TAGS)):
+        out += [el.get("src", ""), el.get("poster", "")] + [s.get("src", "") for s in el.find_all("source")]
+    return [a.strip() for a in out if a and a.strip()]
+
+
+def check_added(before: BeautifulSoup, after: BeautifulSoup, images: "Images",
+                old_md: str = "", new_md: str = "") -> None:
+    """Refuse a change that adds anything unsafe, an embed from a source off the
+    allowed list, or an <object>/<embed>. What the page already has is left alone.
+    Nothing is silently removed, so the confirmation shows what will be saved."""
+    added = unsafe_parts(after, new_md) - unsafe_parts(before, old_md)
+    if added:
+        what = next(iter(added))[0]
+        raise EditError("unsafe_html", f"the new content adds {what}; scripts, styles, forms, event handlers and "
+                                       "javascript: links cannot be written to the knowledge base")
+    old_addresses = set(embed_addresses(before))
+    allowed = [*images.embed_sources, images.own_origin]
+    for a in embed_addresses(after):
+        if a in old_addresses:
+            continue
+        if not source_allowed(urljoin(images.own_origin.rstrip("/") + "/", a), allowed):
+            raise EditError("embed_not_allowed", f"{a[:120]} is not an allowed embed source "
+                                                 f"(allowed: {' '.join(images.embed_sources)} and this BookStack)")
+    plugins = Counter(str(t) for t in after.body.find_all(["object", "embed"])) \
+        - Counter(str(t) for t in before.body.find_all(["object", "embed"]))
+    if plugins:
+        raise EditError("embed_not_allowed", "<object> and <embed> cannot be added; use an <iframe>, <video> "
+                                             "or <audio> from an allowed source")
+
+
+def strip_ids(html: str) -> str:
+    """Drop bkmrk- ids from new content; the planner sets anchors itself."""
+    soup = soup_of(html)
+    for t in soup.body.find_all(id=re.compile(r"^bkmrk-")):
+        del t.attrs["id"]
     return "".join(str(c) for c in soup.body.children)
 
 
@@ -175,6 +225,10 @@ def embed(content: str, sources: list[str], own_origin: str) -> str:
     if el is None:
         raise EditError("format_mismatch", "an embed is exactly one <iframe>, <video> or <audio> element "
                                            "with nothing else around it")
+    bad = unsafe_parts(soup_of(str(el)))
+    if bad:
+        raise EditError("unsafe_html", f"the new content adds {next(iter(bad))[0]}; event handlers cannot be "
+                                       "written to the knowledge base")
     addresses = [el.get("src", ""), el.get("poster", "")] + [s.get("src", "") for s in el.find_all("source")]
     addresses = [a for a in addresses if a]
     if not addresses:
@@ -314,7 +368,7 @@ async def render_md(md: str, images: Images) -> tuple[list[str], str]:
         if _lone_embed(h) is not None:     # checked and cleaned by _md_embeds
             out.append(embed(h, images.embed_sources, images.own_origin))
         else:
-            out += _elements(await images.check_html(sanitize(h)))
+            out += _elements(await images.check_html(strip_ids(h)))
     return out, md.strip("\n")
 
 
@@ -365,9 +419,12 @@ def _cap(text: str) -> str:
     return text[:DIFF_TOTAL_CHARS].rsplit("\n", 1)[0] + "\n… (change too long, showing the first part only)"
 
 
-def _finish(page: dict, segs: list[Segment], diff: str, stats: dict, images: Images) -> Plan:
+def _finish(page: dict, blocks: list[Block], segs: list[Segment], diff: str, stats: dict, images: Images,
+            new_md: str) -> Plan:
     """A block-page plan (Markdown-editor pages are planned by mdsource)."""
     html = "".join(s.html for s in segs)
+    check_added(soup_of(page.get("raw_html") or page.get("html") or ""), soup_of(html), images,
+                "\n".join(b.content for b in blocks), new_md)
     return Plan(page["id"], "wysiwyg", html, None, _cap(diff), stats, images.used_uploads)
 
 
@@ -450,7 +507,7 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
             if not _looks_html(content):
                 raise EditError("format_mismatch", f"op {i}: {op.block} is an html block; send HTML, "
                                                    "not Markdown, so its layout is kept")
-            html = await images.check_html(sanitize(content))
+            html = await images.check_html(strip_ids(content))
             els = _elements(html)
             md_src = None
         else:
@@ -469,7 +526,8 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
         out += before.get(id(s), [])
         out += replaced.get(id(s), [s])
         out += after.get(id(s), [])
-    return _finish(page, out, "\n".join(diff).strip(), stats, images)
+    new_md = "\n".join(x for o in ops for x in (o.content, o.new) if x)
+    return _finish(page, blocks, out, "\n".join(diff).strip(), stats, images, new_md)
 
 
 # ---- replace_page ------------------------------------------------------------------
@@ -541,7 +599,8 @@ async def plan_replace(page: dict, blocks: list[Block], content: str, images: Im
     stats = {"kept": len(kept), "blocks_before": len(blocks),
              "blocks_after": len([s for s in out if s.pos is not None or s.new]),
              "anchors_lost": len(old_ids - new_ids)}
-    return _finish(page, out, "\n".join(diff).strip() or "(no change to the content)", stats, images)
+    return _finish(page, blocks, out, "\n".join(diff).strip() or "(no change to the content)", stats, images,
+                   content)
 
 
 # ---- create_page --------------------------------------------------------------------
@@ -550,6 +609,7 @@ async def plan_create(markdown: str, images: Images) -> tuple[str, str]:
     els, markdown = await render_md(markdown, images)
     if not els:
         raise EditError("bad_op", "the page content is empty")
+    check_added(soup_of(""), soup_of("".join(els)), images, "", markdown)
     return "".join(els), "\n".join(_side("+ ", markdown)).strip()
 
 

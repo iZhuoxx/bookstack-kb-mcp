@@ -54,9 +54,42 @@ async def main():
     blocks, _ = page_blocks(PAGE, [])
     ids = {b.content[:5]: b.id for b in blocks}
 
-    s = writes.sanitize('<p onclick="x()">hi<script>alert(1)</script><a href="javascript:x">l</a></p>')
-    check("sanitize drops scripts, handlers and javascript: links",
-          "script" not in s and "onclick" not in s and "javascript" not in s, s)
+    # unsafe content is refused, never silently removed, so the confirmation shows what is saved
+    for name, op in (("handler in an html block", writes.Op("replace", "b3", content='<p class="callout info" onclick="x()">t</p>')),
+                     ("script in an html block", writes.Op("replace", "b3", content='<p class="callout info">t<script>x()</script></p>')),
+                     ("javascript: href in an html block", writes.Op("replace", "b3", content='<p class="callout info"><a href="javascript:x()">t</a></p>')),
+                     ("str_replace adding a handler", writes.Op("str_replace", "b3", old='class="callout info"', new='class="callout info" onmouseover="x()"')),
+                     ("javascript: link in Markdown", writes.Op("replace", "b2", content="[go](javascript:alert(1))")),
+                     ("raw script in Markdown", writes.Op("insert", "b2", content="<script>alert(1)</script>")),
+                     ("style element in Markdown", writes.Op("insert", "b2", content="<style>p{color:red}</style>")),
+                     ("form in Markdown", writes.Op("insert", "b2", content='<form action="/x"><input name="a"></form>')),
+                     ("srcdoc", writes.Op("insert", "b2", content='<div srcdoc="&lt;script&gt;">x</div>'))):
+        check(f"refused, not stripped: {name}",
+              await expect_error("unsafe_html", writes.plan_edit(PAGE, blocks, [op], images(PAGE))))
+    plan = await writes.plan_edit(PAGE, blocks, [writes.Op("replace", "b3", content='<p class="callout warning">New text.</p>')],
+                                  images(PAGE))
+    check("html block: what the confirmation shows is what is saved",
+          '+ <p class="callout warning">New text.</p>' in plan.diff
+          and '<p class="callout warning" id="bkmrk-c">New text.</p>' in plan.html, plan.diff + plan.html)
+    check("html block: off-list iframe inside it is refused", await expect_error("embed_not_allowed", writes.plan_edit(
+        PAGE, blocks, [writes.Op("replace", "b3", content='<div><iframe src="https://evil.example.net/x"></iframe></div>')],
+        images(PAGE))))
+    check("html block: <object> is refused", await expect_error("embed_not_allowed", writes.plan_edit(
+        PAGE, blocks, [writes.Op("replace", "b3", content='<div><object data="/x.swf"></object></div>')], images(PAGE))))
+    plan = await writes.plan_edit(PAGE, blocks, [writes.Op("replace", "b3", content=(
+        '<table><tr><td><iframe src="https://www.youtube.com/embed/t"></iframe></td></tr></table>'))], images(PAGE))
+    check("html block: allowed iframe inside a table is kept as shown",
+          '<iframe src="https://www.youtube.com/embed/t"></iframe>' in plan.html, plan.html)
+    legacy = {"id": 2, "editor": "wysiwyg", "raw_html": (
+        '<p id="bkmrk-old" onclick="legacy()">Old text with a handler.</p><p id="bkmrk-n">Next.</p>')}
+    lb, _ = page_blocks(legacy, [])
+    plan = await writes.plan_edit(legacy, lb, [writes.Op("str_replace", "b2", old="Next.", new="Then.")], images(legacy))
+    check("what the page already has is left alone when editing elsewhere",
+          'onclick="legacy()"' in plan.html and "Then." in plan.html, plan.html)
+    check("create_page refuses a script", await expect_error("unsafe_html", writes.plan_create(
+        "Hello\n\n<script>x()</script>", images(PAGE))))
+    check("replace_page refuses a handler", await expect_error("unsafe_html", writes.plan_replace(
+        PAGE, blocks, '<p onclick="x()">Hi</p>\n\n<!-- kb:keep b4 -->', images(PAGE))))
 
     plan = await writes.plan_edit(PAGE, blocks, [writes.Op("str_replace", "b2", old="Alpha", new="Gamma")], images(PAGE))
     check("str_replace keeps the block anchor", 'id="bkmrk-a">Gamma paragraph' in plan.html, plan.html)
@@ -120,10 +153,14 @@ async def main():
           and '+ <iframe allowfullscreen="" height="315" src="https://www.youtube.com/embed/new"' in plan.diff,
           plan.diff)
     plan = await media(writes.Op("replace", "b2", content='<iframe src="https://player.vimeo.com/video/9" '
-                                                          'onload="steal()" style="x" srcdoc="<b>">x</iframe>'))
-    check("media replace: allowed host saved, handlers/style/srcdoc dropped",
-          'src="https://player.vimeo.com/video/9"' in plan.html and "onload" not in plan.html
-          and "srcdoc" not in plan.html and "style" not in plan.html, plan.html)
+                                                          'style="x">x</iframe>'))
+    check("media replace: allowed host saved, style dropped (the diff shows the cleaned element)",
+          'src="https://player.vimeo.com/video/9"' in plan.html and "style" not in plan.html
+          and "style" not in plan.diff, plan.html)
+    for name, html in (("event handler", '<iframe src="https://player.vimeo.com/video/9" onload="steal()"></iframe>'),
+                       ("srcdoc", '<iframe src="https://player.vimeo.com/video/9" srcdoc="<b>"></iframe>')):
+        check(f"media replace refused, not stripped: {name}", await expect_error("unsafe_html", media(
+            writes.Op("replace", "b2", content=html))))
     plan = await media(writes.Op("replace", "b3", content='<video controls><source src="/attachments/8" '
                                                           'type="video/mp4"></video>'))
     check("video on BookStack itself is allowed, anchor kept",
@@ -135,11 +172,12 @@ async def main():
                        ("lookalike host", '<iframe src="https://www.youtube.com.evil.net/x"></iframe>'),
                        ("plain http", '<iframe src="http://www.youtube.com/embed/x"></iframe>'),
                        ("scheme-relative other host", '<iframe src="//evil.example.net/x"></iframe>'),
-                       ("javascript: address", '<iframe src="javascript:alert(1)"></iframe>'),
                        ("video source elsewhere", '<video><source src="https://evil.example.net/v.mp4"></video>'),
                        ("poster elsewhere", '<video src="/attachments/8" poster="https://evil.example.net/p.png"></video>')):
         check(f"media replace refused: {name}", await expect_error("embed_not_allowed", media(
             writes.Op("replace", "b2", content=html))))
+    check("media replace refused: javascript: address", await expect_error("unsafe_html", media(
+        writes.Op("replace", "b2", content='<iframe src="javascript:alert(1)"></iframe>'))))
     for name, html in (("text instead of an embed", "Just text"),
                        ("two embeds", '<iframe src="https://www.youtube.com/a"></iframe>'
                                       '<iframe src="https://www.youtube.com/b"></iframe>'),
@@ -149,10 +187,12 @@ async def main():
             writes.Op("replace", "b2", content=html))))
     check("object embeds stay read-only", await expect_error("readonly_block", media(writes.Op("delete", "b4"))))
     # inserting new embeds: on a line of their own, same allowlist
+    check("insert an iframe with a handler is refused", await expect_error("unsafe_html", media(writes.Op(
+        "insert", "b1", content='<iframe src="https://www.youtube.com/embed/new1" onload="x()"></iframe>'))))
     plan = await media(writes.Op("insert", "b1", content='Watch this first:\n'
-                                 '<iframe src="https://www.youtube.com/embed/new1" onload="x()" width="560"></iframe>\n'
+                                 '<iframe src="https://www.youtube.com/embed/new1" width="560"></iframe>\n'
                                  'Then read on.'))
-    check("insert an iframe between text: allowed host kept, handler dropped, text around it kept",
+    check("insert an iframe between text: allowed host kept, text around it kept",
           '<p>Watch this first:</p><iframe src="https://www.youtube.com/embed/new1" width="560"></iframe>'
           '<p>Then read on.</p>' in plan.html, plan.html)
     check("insert diff shows the cleaned embed",

@@ -287,9 +287,10 @@ def _ops(ops: list[EditOp]) -> list[writes.Op]:
     return [writes.Op(o.op, o.block, o.position, o.content, o.old, o.new, o.line) for o in ops]
 
 
-async def _plan_edit(w: Who, page_id: int, ops: list[EditOp]):
+async def _plan_edit(w: Who, page_id: int, base_revision: int, ops: list[EditOp]):
     bs = st().bs(w.cred)
     page, meta, blocks, resolver = await _load(bs, page_id)
+    _version_check(page, base_revision)    # first: ops refer to the revision that was read
     images = await _images(bs, meta, resolver, page.get("raw_html", ""), w)
     if meta["editor"] == "markdown":
         src = mdsource.view(page.get("markdown") or "", meta["gallery"])
@@ -302,10 +303,9 @@ async def _plan_edit(w: Who, page_id: int, ops: list[EditOp]):
 async def confirm_edit(page_id: int, base_revision: int, ops: list[EditOp], ctx: Context):
     w = who(ctx)
     try:
-        bs, page, meta, plan = await _plan_edit(w, page_id, ops)
+        bs, page, meta, plan = await _plan_edit(w, page_id, base_revision, ops)
     except (writes.EditError, BookStackError) as e:
         raise edit_error(e)
-    _version_check(page, base_revision)
     return await ask(ctx, w.cred, f"Change \"{page['name']}\"?\n\n{plan.diff}")
 
 
@@ -315,7 +315,8 @@ async def confirm_edit(page_id: int, base_revision: int, ops: list[EditOp], ctx:
     "(after/before), delete or str_replace (exact, unique text inside one block). md and heading blocks take "
     "Markdown; html blocks take HTML; media blocks take one <iframe>, <video> or <audio> element whose source is "
     "on the server's allowed list (ALLOWED_IFRAME_SOURCES, as in BookStack). To add a video or iframe, insert "
-    "that element alone on its own line (same allowed list). Read-only blocks (drawio, include) cannot be changed.\n"
+    "that element alone on its own line (same allowed list). Read-only blocks (drawio, include) cannot be changed. "
+    "New scripts, styles, forms, event handlers and javascript: links are refused, never silently removed.\n"
     "Markdown pages (editor markdown): read_page shows the Markdown source with line numbers, and ops edit that "
     "source like a text editor: str_replace (old: exact text, unique in the source; new \"\" removes it) or "
     "insert (content goes after source line `line`; 0 = top). No block ids. Ops apply in order, and line numbers "
@@ -336,17 +337,17 @@ async def edit_page(
     if a.action != "accept":
         return declined("edit_page", w, page_id, a)
     try:
-        bs, page, meta, plan = await _plan_edit(w, page_id, ops)
+        bs, page, meta, plan = await _plan_edit(w, page_id, base_revision, ops)
     except (writes.EditError, BookStackError) as e:
         raise edit_error(e)
-    _version_check(page, base_revision)    # changed while the person was deciding?
     return await _save("edit_page", w, bs, page, meta, plan, a)
 
 
 # ---- replace_page ---------------------------------------------------------------------
-async def _plan_replace(w: Who, page_id: int, content: str):
+async def _plan_replace(w: Who, page_id: int, base_revision: int, content: str):
     bs = st().bs(w.cred)
     page, meta, blocks, resolver = await _load(bs, page_id)
+    _version_check(page, base_revision)
     images = await _images(bs, meta, resolver, page.get("raw_html", ""), w)
     if meta["editor"] == "markdown":
         src = mdsource.view(page.get("markdown") or "", meta["gallery"])
@@ -359,10 +360,9 @@ async def _plan_replace(w: Who, page_id: int, content: str):
 async def confirm_replace(page_id: int, base_revision: int, content: str, ctx: Context):
     w = who(ctx)
     try:
-        bs, page, meta, plan = await _plan_replace(w, page_id, content)
+        bs, page, meta, plan = await _plan_replace(w, page_id, base_revision, content)
     except (writes.EditError, BookStackError) as e:
         raise edit_error(e)
-    _version_check(page, base_revision)
     return await ask(ctx, w.cred, f"Rewrite \"{page['name']}\"?\n\n{plan.diff}")
 
 
@@ -387,10 +387,9 @@ async def replace_page(
     if a.action != "accept":
         return declined("replace_page", w, page_id, a)
     try:
-        bs, page, meta, plan = await _plan_replace(w, page_id, content)
+        bs, page, meta, plan = await _plan_replace(w, page_id, base_revision, content)
     except (writes.EditError, BookStackError) as e:
         raise edit_error(e)
-    _version_check(page, base_revision)
     return await _save("replace_page", w, bs, page, meta, plan, a)
 
 

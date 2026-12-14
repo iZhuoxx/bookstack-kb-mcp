@@ -234,14 +234,21 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
           json.dumps(d))
     check("list replace keeps the list anchor", by(q2, starts("- alpha"))["src"] == lst["src"])
 
-    # html block replaced with HTML; scripts and handlers stripped, class kept
-    r, d, text = await edit(a, pid, [{"op": "replace", "block": by(q2, lambda b: "gloves" in b["content"])["id"],
+    # html block replaced with HTML: a script or handler is refused before asking; clean HTML is saved as shown
+    gloves = by(q2, lambda b: "gloves" in b["content"])["id"]
+    n0 = len(asker.messages)
+    r, d, text = await edit(a, pid, [{"op": "replace", "block": gloves,
                                       "content": '<p class="callout warning" onclick="steal()">Wear gloves and '
                                                  'goggles.<script>alert(1)</script></p>'}])
+    check("html block with a script and handler -> unsafe_html, nobody asked",
+          err(r, text, "unsafe_html") and len(asker.messages) == n0, text)
+    r, d, text = await edit(a, pid, [{"op": "replace", "block": gloves,
+                                      "content": '<p class="callout warning">Wear gloves and goggles.</p>'}])
     raw = bs_page(pid)["raw_html"]
-    check("html block takes HTML: saved with callout class, no script or onclick",
+    check("html block takes HTML: saved with callout class, exactly as the box showed",
           d.get("status") == "saved" and 'class="callout warning"' in raw and "goggles" in raw
-          and "<script" not in raw and "onclick" not in raw, raw[raw.find("goggles") - 120:raw.find("goggles") + 60])
+          and '+ <p class="callout warning">Wear gloves and goggles.</p>' in asker.messages[-1],
+          raw[raw.find("goggles") - 120:raw.find("goggles") + 60])
     q = await read(a, pid)
     check("callout keeps its anchor after an html replace",
           by(q, lambda b: "goggles" in b["content"])["src"] == callout["src"])
@@ -302,6 +309,22 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
     check("page changed while the box was open -> revision_conflict after accept, colleague's text kept",
           err(r, text, "revision_conflict") and raw["revision_count"] == before + 1
           and "Racing edit." not in raw["raw_html"] and "meanwhile" in raw["raw_html"], text)
+
+    # the colleague changes the very text being replaced: still revision_conflict, not no_match
+    q = await read(a, pid)
+    target = next(b for b in q["blocks"] if b["type"] == "md" and "meanwhile" in b["content"])
+
+    class Rewriter(Asker):
+        async def __call__(self, context, params):
+            raw = bs_page(pid)
+            httpx.put(f"{API}/pages/{pid}", headers=BS_AUTH,
+                      json={"html": raw["raw_html"].replace("meanwhile", "in the meantime")}).raise_for_status()
+            return await super().__call__(context, params)
+    async with Agent(a.url, KEYS["agent-admin"], Rewriter(), EMPLOYEE) as m:
+        r, d, text = await edit(m, pid, [{"op": "str_replace", "block": target["id"], "old": "meanwhile",
+                                          "new": "later"}], rev=q["page"]["revision"])
+    check("the replaced text changed while the box was open -> revision_conflict, not no_match",
+          err(r, text, "revision_conflict") and "in the meantime" in bs_page(pid)["raw_html"], text)
 
     # closing the box (cancel) = declined, nothing written
     rev = bs_page(pid)["revision_count"]
@@ -387,23 +410,26 @@ async def media_cases(a: Agent, asker: Asker, pages: Pages):
     check("media replace with text -> format_mismatch", err(r, text, "format_mismatch"), text)
     check("refused media edits never ask the person", len(asker.messages) == n0, str(len(asker.messages) - n0))
 
+    r, _, text = await edit(a, pid, [{"op": "replace", "block": vm["id"], "content":
+                                      '<iframe src="https://player.vimeo.com/video/333" onload="steal()"></iframe>'}])
+    check("media replace with an event handler -> unsafe_html", err(r, text, "unsafe_html"), text)
     r, d, text = await edit(a, pid, [{"op": "replace", "block": vm["id"], "content":
-                                      '<iframe src="https://player.vimeo.com/video/333" onload="steal()" '
+                                      '<iframe src="https://player.vimeo.com/video/333" '
                                       'width="640" height="360"></iframe>'}])
     raw = bs_page(pid)["raw_html"]
-    check("media replace: handler dropped, new Vimeo video saved",
-          d.get("status") == "saved" and "vimeo.com/video/333" in raw and "steal" not in raw, text)
+    check("media replace: new Vimeo video saved",
+          d.get("status") == "saved" and "vimeo.com/video/333" in raw, text)
     # insert a new video
     first = by(p, starts("Training videos"))
     r, d, text = await edit(a, pid, [{"op": "insert", "block": first["id"], "content":
                                       "Start with the overview:\n\n"
                                       '<iframe src="https://www.youtube-nocookie.com/embed/cccc3333" '
-                                      'width="560" height="315" onclick="x()"></iframe>'}])
+                                      'width="560" height="315"></iframe>'}])
     raw = bs_page(pid)["raw_html"]
     p3 = await read(a, pid)
     new_vid = [b for b in p3["blocks"] if b["type"] == "media" and "cccc3333" in b["content"]]
-    check("insert a new YouTube embed: saved, handler dropped, reads back as an editable media block",
-          d.get("status") == "saved" and "youtube-nocookie.com/embed/cccc3333" in raw and "onclick" not in raw
+    check("insert a new YouTube embed: saved, reads back as an editable media block",
+          d.get("status") == "saved" and "youtube-nocookie.com/embed/cccc3333" in raw
           and len(new_vid) == 1 and new_vid[0]["editable"] and "Start with the overview" in raw, text)
     check("insert box shows the new embed", "+ <iframe" in asker.messages[-1]
           and "cccc3333" in asker.messages[-1], asker.messages[-1][:400])

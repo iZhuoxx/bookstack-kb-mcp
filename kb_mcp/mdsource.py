@@ -28,13 +28,13 @@ import difflib
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 from markdown_it import MarkdownIt
 
-from .blocks import EMBED_TAGS, INCLUDE_RE, ImageResolver
-from .writes import DROP_TAGS, KEEP_RE, REF_RE, URL_ATTRS, EditError, Images, Op, Plan, _cap, source_allowed
+from .blocks import INCLUDE_RE, ImageResolver
+from .writes import KEEP_RE, REF_RE, EditError, Images, Op, Plan, _cap, check_added, soup_of
 
 _md = MarkdownIt("commonmark", {"html": True}).enable("table").enable("strikethrough")
 
@@ -42,10 +42,6 @@ MD_IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\(\s*<?([^\s)>]+)")             # ![alt]
 HTML_IMG_RE = re.compile(r"""<img\b[^>]*?\bsrc\s*=\s*(["'])(.*?)\1""", re.I | re.S)
 ATX_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*(?:#+[ \t]*)?$")
 FENCE_RE = re.compile(r"^ {0,3}(```|~~~)")
-UNSAFE_TAGS = DROP_TAGS - EMBED_TAGS - {"object", "embed"}
-BAD_URL_RE = re.compile(r"\s*(javascript|vbscript|data:text)", re.I)
-# Markdown link targets: markdown-it refuses these itself, but BookStack's renderer is its own
-MD_BAD_LINK_RE = re.compile(r"\]\(\s*<?\s*((?:javascript|vbscript|data:text)[^)\s>]*)", re.I)
 
 
 @dataclass
@@ -194,30 +190,7 @@ async def _unview(text: str, src: Source, images: Images) -> str:
 
 
 def _render(markdown: str) -> BeautifulSoup:
-    return BeautifulSoup(f"<body>{_md.render(markdown)}</body>", "lxml")
-
-
-def _unsafe(markdown: str, soup: BeautifulSoup) -> Counter:
-    found: Counter = Counter((f"a {m.group(1).split(':')[0].lower()}: address", m.group(1))
-                             for m in MD_BAD_LINK_RE.finditer(markdown))
-    for t in soup.body.find_all(True):
-        if t.name in UNSAFE_TAGS:
-            found[(f"a <{t.name}> element", str(t))] += 1
-        for a, v in t.attrs.items():
-            v = " ".join(v) if isinstance(v, list) else str(v)
-            a = a.lower()
-            if a.startswith("on") or a == "srcdoc":
-                found[(f"a {a} attribute on <{t.name}>", v)] += 1
-            elif a in URL_ATTRS and BAD_URL_RE.match(v):
-                found[(f"a {v.split(':')[0].strip().lower()}: address", v)] += 1
-    return found
-
-
-def _addresses(soup: BeautifulSoup) -> list[str]:
-    out = []
-    for el in soup.body.find_all(list(EMBED_TAGS)):
-        out += [el.get("src", ""), el.get("poster", "")] + [s.get("src", "") for s in el.find_all("source")]
-    return [a.strip() for a in out if a and a.strip()]
+    return soup_of(_md.render(markdown))
 
 
 def _readonly(markdown: str, soup: BeautifulSoup) -> Counter:
@@ -229,24 +202,7 @@ def _readonly(markdown: str, soup: BeautifulSoup) -> Counter:
 def check(old: str, new: str, images: Images) -> None:
     """Refuse a new source that adds anything a block edit would not allow."""
     before, after = _render(old), _render(new)
-    added = _unsafe(new, after) - _unsafe(old, before)
-    if added:
-        what = next(iter(added))[0]
-        raise EditError("unsafe_html", f"the new source adds {what}; scripts, styles, forms, event handlers and "
-                                       "javascript: links cannot be written to the knowledge base")
-    old_addresses = set(_addresses(before))
-    allowed = [*images.embed_sources, images.own_origin]
-    for a in _addresses(after):
-        if a in old_addresses:
-            continue
-        if not source_allowed(urljoin(images.own_origin.rstrip("/") + "/", a), allowed):
-            raise EditError("embed_not_allowed", f"{a[:120]} is not an allowed embed source "
-                                                 f"(allowed: {' '.join(images.embed_sources)} and this BookStack)")
-    plugins = Counter(str(t) for t in after.body.find_all(["object", "embed"])) \
-        - Counter(str(t) for t in before.body.find_all(["object", "embed"]))
-    if plugins:
-        raise EditError("embed_not_allowed", "<object> and <embed> cannot be added; use an <iframe>, <video> "
-                                             "or <audio> from an allowed source")
+    check_added(before, after, images, old, new)
     old_srcs = {im.get("src", "") for im in before.body.find_all("img")}
     gallery_urls = {g.get("url") for g in images.by_id.values()}
     for im in after.body.find_all("img"):
