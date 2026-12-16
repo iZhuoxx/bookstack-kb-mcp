@@ -23,7 +23,7 @@ includes, images and embeds are atomic tokens in the page text (see pagetext.py)
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, asdict, field
+from dataclasses import dataclass, asdict
 from urllib.parse import unquote, urlparse
 
 from bs4 import BeautifulSoup, NavigableString, Tag

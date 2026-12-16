@@ -1,5 +1,5 @@
 """Model-agnostic citations:
-the server hands out `src` handles, any model writes
+the model names the page (or a search passage's `src` handle) and writes
 <cite src="..." q="exact quote">claim</cite>, the server verifies the quote
 against the live page and turns it into a citation object."""
 from __future__ import annotations
@@ -15,9 +15,10 @@ relies on a source must be wrapped in a cite tag:
   <cite src="SRC" q="EXACT QUOTE">your sentence</cite>
 
 Rules:
-- src: copy the src value of the source block exactly, e.g. p12#bkmrk-backup-steps.
-- q: a short passage (under 120 characters) copied word for word from that block.
-  Never paraphrase inside q. Use ... only to skip words inside one block.
+- src: p and the page id, e.g. p12 (a page you read with read_page), or the src of
+  a kb_search passage exactly, e.g. p12#bkmrk-backup-steps.
+- q: a short passage (under 120 characters) copied word for word from that page.
+  Never paraphrase inside q. Use ... only to skip words inside one paragraph.
 - A sentence may carry several cite tags; do not nest them.
 - Do not cite anything that is not in the sources. If the sources do not answer
   the question, say so plainly.

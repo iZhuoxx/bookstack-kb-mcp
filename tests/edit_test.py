@@ -27,6 +27,9 @@ from mcp.client.streamable_http import streamable_http_client
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from kb_mcp import pagetext  # noqa: E402
+from kb_mcp.blocks import page_blocks  # noqa: E402
 KEYS = json.loads((ROOT / "config/dev-mcp-keys.json").read_text())
 ADMIN_TOKEN = json.loads((ROOT / "config/.seed-admin-token.json").read_text())
 BOOKSTACK = "http://localhost:6875"
@@ -102,10 +105,26 @@ def line_of(d: dict, startswith: str) -> int:
     return d["first_line"] + next(i for i, ln in enumerate(lines) if ln.startswith(startswith))
 
 
+def index_of(d: dict) -> list[dict]:
+    """The blocks behind a block page's text, worked out here from the stored HTML
+    (read_page itself has no block index): lines, type, src (anchor) and the
+    block's text as read_page showed it. Call it before the page changes again."""
+    blocks, _ = page_blocks(bs_page(d["page"]["id"]), [])
+    shown = d["text"].split("\n")
+    out, line = [], 1
+    for u in pagetext.visible(pagetext.units_of(blocks)):
+        n = u.text.count("\n") + 1
+        b = u.blocks[0]
+        text = "\n".join(shown[line - d["first_line"]:line - d["first_line"] + n])
+        out.append({"lines": [line, line + n - 1], "type": b.type, "src": b.src, "text": text})
+        line += n + 1
+    return out
+
+
 def block(d: dict, startswith: str) -> dict:
-    """The read_page block index entry (lines, type, src) of the block holding that line."""
+    """The block (lines, type, src, text) holding the first line that starts with startswith."""
     n = line_of(d, startswith)
-    return next(b for b in d["blocks"] if b["lines"][0] <= n <= b["lines"][1])
+    return next(b for b in index_of(d) if b["lines"][0] <= n <= b["lines"][1])
 
 
 def line_text(d: dict, startswith: str) -> str:
@@ -165,7 +184,7 @@ async def run(mcp_url: str, created: list[int]):
         check("create_page: ai-edited and given tags set", {"ai-edited", "topic"} <= tags, str(tags))
 
         _, page, text = await admin.call("read_page", page_id=pid)
-        img = [b for b in page["blocks"] if b["type"] == "image"]
+        img = [b for b in index_of(page) if b["type"] == "image"]
         check("create_page: staged image uploaded to the new page's gallery",
               img and "![Coffee machine](kb://img/" in page["text"], page.get("text", "")[:400])
         rev = page["page"]["revision"]
@@ -252,23 +271,25 @@ async def run(mcp_url: str, created: list[int]):
         check("replace_page that removes most text -> asked, not refused (declined here)",
               not r.is_error and d.get("status") == "declined" and "+ Short." in asker.messages[-1], text)
 
-        # ---- replace_page with keep markers
+        # ---- replace_page that sends the first blocks back as read
         _, page, _ = await admin.call("read_page", page_id=pid)
         rev = page["page"]["revision"]
-        keep = "\n\n".join(f"<!-- kb:keep {b['src']} -->" for b in page["blocks"][:4])
+        old_index = index_of(page)
+        keep = "\n\n".join(b["text"] for b in old_index[:4])
         new_content = (f"{keep}\n\n## Notes\n\nDescale the machine every two weeks. Use only the approved "
                        "descaler from the store. Log each descale in the maintenance book.\n")
         _, d, text = await admin.call("replace_page", page_id=pid, base_revision=rev, content=new_content)
-        check("replace_page with keep markers: saved", d.get("status") == "saved", text)
+        check("replace_page with the first blocks as read: saved", d.get("status") == "saved", text)
         replace_id = d.get("change_id")
         check("replace_page confirmation shows a line diff",
               "- Descale the machine every month." in asker.messages[-1]
               and "+ Descale the machine every two weeks." in asker.messages[-1], asker.messages[-1][-500:])
         _, after, _ = await admin.call("read_page", page_id=pid)
         check("kept blocks keep their anchors",
-              [b["src"] for b in after["blocks"][:4]] == [b["src"] for b in page["blocks"][:4]])
+              [b["src"] for b in index_of(after)[:4]] == [b["src"] for b in old_index[:4]])
         notes_h = block(after, "## Notes")
-        old_notes_h = block(page, "## Notes")
+        n = line_of(page, "## Notes")
+        old_notes_h = next(b for b in old_index if b["lines"][0] <= n <= b["lines"][1])
         check("rewritten block with unchanged text gets its old anchor back", notes_h["src"] == old_notes_h["src"],
               f"{old_notes_h['src']} -> {notes_h['src']}")
 

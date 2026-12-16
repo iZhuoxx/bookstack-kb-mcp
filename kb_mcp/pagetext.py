@@ -75,17 +75,6 @@ def split_lines(text: str) -> list[str]:
     return text.split("\n") if text else []
 
 
-def line_index(units: list[Unit]) -> list[dict]:
-    """Which lines of the page text each block covers (1-based, inclusive)."""
-    out, line = [], 1
-    for u in visible(units):
-        n = u.text.count("\n") + 1
-        b = u.blocks[0] if len(u.blocks) == 1 and not u.dirty else None
-        out.append({"lines": [line, line + n - 1], "src": b.src if b else None, "type": b.type if b else None})
-        line += n + 1
-    return out
-
-
 # tokens that stand for content kept exactly as stored: changed whole or not at all
 ATOMIC_RE = re.compile(
     r"!\[[^\]\n]*\]\(kb://(?:drawio|obj)/[A-Za-z0-9]+\)"

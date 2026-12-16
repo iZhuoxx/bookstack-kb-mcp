@@ -89,10 +89,6 @@ async def main():
     check("page text: blocks joined by a blank line",
           text.startswith("## Intro\n\nAlpha paragraph") and "\n\n{{@5#bkmrk-x}}\n\n- one\n- two\n- three\n\n" in text,
           text)
-    idx = pagetext.line_index(pagetext.units_of(blocks))
-    check("page text: line index with src and type",
-          idx[0] == {"lines": [1, 1], "src": "p1#bkmrk-intro", "type": "heading"}
-          and idx[4] == {"lines": [9, 11], "src": "p1#bkmrk-l", "type": "md"}, str(idx))
     check("no block is read-only: Block has no editable flag", not hasattr(blocks[0], "editable"))
 
     # unsafe content is refused, never silently removed, so the confirmation shows what is saved
@@ -127,7 +123,7 @@ async def main():
     check("create_page refuses a script", await expect_error("unsafe_html", writes.plan_create(
         "Hello\n\n<script>x()</script>", images(PAGE))))
     check("replace_page refuses a handler", await expect_error("unsafe_html", replace(
-        PAGE, '<p onclick="x()">Hi</p>\n\n<!-- kb:keep p1#bkmrk-inc -->')))
+        PAGE, '<p onclick="x()">Hi</p>\n\n' + text)))
 
     # text-editor ops on the page text
     p = await plan(PAGE, sr("Alpha", "Gamma"))
@@ -310,13 +306,13 @@ async def main():
     p = await replace(PAGE, text.replace("Beta paragraph", "Beta section"))
     check("replace_page rebuilds only changed blocks",
           p.stats["blocks_rebuilt"] == 1 and '<p id="bkmrk-b">Beta section' in p.html, str(p.stats) + p.html)
-    p = await replace(PAGE, "## Intro\n\n<!-- kb:keep p1#bkmrk-c -->\n\nNew closing words.")
+    callout = next(ln for ln in text.split("\n") if ln.startswith('<p class="callout info"'))
+    p = await replace(PAGE, f"## Intro\n\n{callout}\n\nNew closing words.")
     check("replace_page lists what it removes",
           p.diff.startswith("Removes: page include {{@5#bkmrk-x}}"), p.diff)
-    check("replace_page kb:keep stands for the block as it is",
+    check("replace_page keeps an HTML block sent back as read",
           '<p class="callout info" id="bkmrk-c">Callout text stays HTML.</p>' in p.html, p.html)
     check("replace_page counts anchors lost", p.stats["anchors_lost"] >= 2, str(p.stats))
-    check("replace_page unknown keep", await expect_error("block_not_found", replace(PAGE, "<!-- kb:keep p1#nope -->")))
     p = await replace(atoms, t.replace("End.", "The end."))
     check("replace_page keeps diagrams, objects and embeds untouched",
           norm(p.html.replace("The end.", "End.")) == norm(atoms["raw_html"]) and p.stats["blocks_rebuilt"] == 1,
@@ -401,10 +397,6 @@ async def markdown_pages():
           f"[![shot.png](kb://img/31)]({WIKI}/gallery/2026-12/shot.png)" in src.text, src.text)
     check("md view: other image shown as kb://ext/1", 'src="kb://ext/1"' in src.text)
     check("md view: numbered lines", mdsource.numbered(lines[:2], 1) == "   1\t## Setup\n   2\t")
-    secs = mdsource.sections(src, blocks)
-    check("md sections: headings with line and citation handle",
-          secs == [{"line": 1, "heading": "## Setup", "src": "p8#bkmrk-setup"},
-                   {"line": 28, "heading": "## Notes", "src": "p8#bkmrk-notes"}], str(secs))
     imgs, ext = mdsource.images_on_page(src)
     check("md images list", imgs == [{"ref": "kb://img/31", "name": "shot.png", "type": "gallery"}]
           and ext == [{"ref": "kb://ext/1", "url": f"{WIKI}/drawio/2026-12/drawing-7.png"}], f"{imgs} {ext}")
@@ -476,8 +468,6 @@ async def markdown_pages():
              [ins(30, f'\n<div drawio-diagram="7"><img src="{WIKI}/drawio/2026-12/drawing-7.png"></div>')])):
         ok, detail = await md_error(code, page, ops)
         check(f"md refused: {name}", ok, detail)
-    ok, detail = await md_error("bad_op", page, replace="<!-- kb:keep b1 -->\nText")
-    check("md replace_page refuses kb:keep lines", ok, detail)
     plan = await md_plan(page, replace="## Setup\n\nShort page.\n")
     check("md replace_page lists the diagram and include it removes",
           plan.diff.startswith("Removes: ") and "draw.io diagram" in plan.diff.split("\n")[0]

@@ -43,7 +43,7 @@ import httpx
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from edit_test import API, BS_AUTH, KEYS, Agent, Asker, bs_page  # noqa: E402
+from edit_test import API, BS_AUTH, KEYS, Agent, Asker, bs_page, index_of  # noqa: E402
 
 EMPLOYEE = "david@example.com"
 PREFIX = "AI scenario "
@@ -120,9 +120,9 @@ def num(d: dict, sub: str) -> int:
 
 
 def blk(d: dict, sub: str) -> dict:
-    """The blocks index entry holding the first line that contains sub."""
+    """The block (lines, type, src, text) holding the first line that contains sub."""
     n = num(d, sub)
-    return next(b for b in d["blocks"] if b["lines"][0] <= n <= b["lines"][1])
+    return next(b for b in index_of(d) if b["lines"][0] <= n <= b["lines"][1])
 
 
 def txt(d: dict, sub: str) -> str:
@@ -149,12 +149,13 @@ def removes_line(box: str) -> str:
 
 
 def keep(b: dict) -> str:
-    return f"<!-- kb:keep {b['src']} -->"
+    """A block sent back to replace_page as read_page showed it."""
+    return b["text"]
 
 
 async def read(agent: Agent, pid: int) -> dict:
     _, d, _ = await agent.call("read_page", page_id=pid)
-    if "blocks" not in d or "text" not in d:
+    if "text" not in d or "blocks" in d:
         raise AssertionError(f"read_page {pid} failed: {json.dumps(d)[:300]}")
     return d
 
@@ -417,7 +418,7 @@ async def media_cases(a: Agent, asker: Asker, pages: Pages):
         f"<p>Second video below. {LONG}</p>"
         '<p><iframe src="https://player.vimeo.com/video/222" width="640" height="360"></iframe></p>'))
     p = await read(a, pid)
-    vids = [b for b in p["blocks"] if b["type"] == "media"]
+    vids = [b for b in index_of(p) if b["type"] == "media"]
     check("read_page: iframes are media blocks showing their embed HTML",
           len(vids) == 2 and blk(p, "aaaa1111") == vids[0] and blk(p, "vimeo.com/video/222") == vids[1]
           and 'src="https://www.youtube.com/embed/aaaa1111"' in txt(p, "aaaa1111")
@@ -529,19 +530,11 @@ async def replace_page_cases(a: Agent, asker: Asker, pages: Pages):
           [blk(q, f"Detail paragraph {i}.")["src"] for i in range(1, 9)] == [b["src"] for b in details])
     replace_change = d.get("change_id")
 
-    # bad keep markers
+    # the page text sent back as read
     q_rev = q["page"]["revision"]
-    keep_all = "\n\n".join(keep(b) for b in q["blocks"])
-    n0 = len(asker.messages)
-    r, _, text = await a.call("replace_page", page_id=pid, base_revision=q_rev,
-                              content=keep_all + f"\n\n<!-- kb:keep p{pid}#bkmrk-no-such-block -->")
-    check("keep marker for a block that does not exist -> block_not_found", err(r, text, "block_not_found"), text)
-    r, _, text = await a.call("replace_page", page_id=pid, base_revision=q_rev,
-                              content=keep_all + "\n\n" + keep(q["blocks"][0]))
-    check("same block kept twice -> block_not_found", err(r, text, "block_not_found"), text)
-    check("bad keep markers never ask the person", len(asker.messages) == n0)
+    keep_all = q["text"]
     r, d, text = await a.call("replace_page", page_id=pid, base_revision=q_rev, content=keep_all)
-    check("replace_page with every block kept: box says nothing changed",
+    check("replace_page with the text as read: box says nothing changed",
           d.get("status") == "saved" and "(no change to the content)" in asker.messages[-1], asker.messages[-1][-200:])
     r, d, text = await a.call("replace_page", page_id=pid, base_revision=bs_page(pid)["revision_count"],
                               content=q["text"])
@@ -614,9 +607,8 @@ async def markdown_page_cases(a: Agent, asker: Asker, pages: Pages):
     check("read_page: raw HTML, * and 1) lists shown exactly as written",
           '<p class="callout warning">Do not power off during backup.</p>' in lines and "1) step one" in lines
           and "* second item" in lines, p.get("source", "")[:400])
-    check("read_page: sections give heading lines and citation handles",
-          [s_["heading"] for s_ in p.get("sections", [])] == ["## Setup", "## Notes"]
-          and all(s_.get("src", "").startswith(f"p{pid}#bkmrk-") for s_ in p["sections"]), json.dumps(p.get("sections")))
+    check("read_page: no sections index, the page url to cite",
+          "sections" not in p and f"cite: {p['page']['url']}" in text, json.dumps(p)[:300])
     _, part, _ = await a.call("read_page", page_id=pid, view_range=[3, 4])
     check("read_page view_range reads lines", part.get("source") == "* first item\n* second item"
           and part.get("first_line") == 3, json.dumps(part)[:200])
@@ -866,7 +858,7 @@ async def undo_and_history_cases(a: Agent, asker: Asker, pages: Pages, mcp_url: 
 
     # replace_page then undo
     p = await read(a, pid)
-    kept = "\n\n".join(keep(b) for b in p["blocks"][1:])
+    kept = "\n\n".join(keep(b) for b in index_of(p)[1:])
     r, d, text = await a.call("replace_page", page_id=pid, base_revision=p["page"]["revision"],
                               content="## Summary\n\nPump checks, short version.\n\n" + kept)
     before_undo = bs_page(pid)["revision_count"]

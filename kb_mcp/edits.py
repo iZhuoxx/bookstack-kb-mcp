@@ -378,8 +378,7 @@ async def confirm_replace(page_id: int, base_revision: int, content: str, ctx: C
     "Rewrite a whole page (for restructuring; prefer edit_page for local changes). Pass the revision you read "
     "as base_revision. content is the full new page text, without read_page's line numbers: the enhanced "
     "Markdown page text on block pages, the Markdown source on Markdown pages. Lines that stay the same are "
-    "kept exactly. On block pages a line <!-- kb:keep SRC --> (SRC from read_page's block list) stands for "
-    "that block as it is. Anything left out is removed, and the confirmation lists removed images, diagrams, "
+    "kept exactly. Anything left out is removed, and the confirmation lists removed images, diagrams, "
     "embeds and includes. The same checks as edit_page apply. The person must agree in their chat app before "
     "anything is written."))
 async def replace_page(

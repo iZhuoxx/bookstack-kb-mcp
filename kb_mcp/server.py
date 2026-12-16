@@ -108,11 +108,11 @@ mcp = MCPServer(
     version="0.2.0",
     instructions=(
         "Search and read the company BookStack knowledge base. Start with kb_search, "
-        "open pages with read_page, and cite with the <cite src q> protocol "
-        "(prompt: citation_protocol). Every content block carries a `src` handle "
-        "such as p12#bkmrk-backup-steps; cite that handle and quote the block word for word. "
-        "Write your answer and pass it to kb_cite to check and number the citations. "
-        "To change a page, read it, then call edit_page (block ops, or text edits on a Markdown page's source) or replace_page with the "
+        "open pages with read_page, and cite each page you used by its url (every search result and "
+        "read_page carry the page's BookStack url), for example as a Markdown link. "
+        "Optionally, kb_cite checks quotes against the pages: write <cite src=\"p12\" q=\"exact quote\">claim</cite> "
+        "tags (prompt: citation_protocol) and it numbers them and links each to the paragraph it found. "
+        "To change a page, read it, then call edit_page (str_replace or insert-at-line on the page text) or replace_page with the "
         "revision you read; the person confirms the change in their chat app before it is saved. "
         "undo_change reverts one of your saved changes."),
 )
@@ -298,12 +298,11 @@ async def load_page(bs: BookStack, page_id: int, with_images: bool = True) -> tu
     "Block pages (editor wysiwyg): the text is enhanced Markdown: CommonMark with tables, ~~strike~~, links "
     "with {target=\"_blank\" rel=\"...\"} and inline <u>, <mark>, <sub>, <sup> and <span style=\"color: "
     "...\">. Blocks Markdown cannot express (callouts, merged table cells, aligned headings) are shown as HTML. "
-    "Blocks are separated by a blank line. blocks lists each block's lines, type and src (the stable handle to "
-    "cite). Atomic content is shown as tokens: images ![alt](kb://img/N) or kb://ext/N, draw.io diagrams "
+    "Blocks are separated by a blank line. Atomic content is shown as tokens: images ![alt](kb://img/N) or kb://ext/N, draw.io diagrams "
     "![draw.io: label](kb://drawio/N), embedded objects ![embedded object](kb://obj/N), page includes "
     "{{@page#anchor}} and <iframe>/<video>/<audio> elements.\n"
-    "Markdown pages (editor markdown): the page's own Markdown source. sections lists the headings with their "
-    "line and src to cite.\n"
+    "Markdown pages (editor markdown): the page's own Markdown source.\n"
+    "Cite the page by page.url in your answer.\n"
     "view_range=[first, last] is line numbers. Call view_image to look at a kb://img/N image if you can see "
     "images. Long pages are cut; continue with next_view_range. To edit, pass page.revision as base_revision "
     "to edit_page/replace_page."))
@@ -326,13 +325,11 @@ async def read_page(
     except ValueError as e:
         raise ToolError(str(e))
     if meta["editor"] == "markdown":
-        return _read_markdown(meta, blocks, view_range)
+        return _read_markdown(meta, view_range)
     units = pagetext.units_of(blocks)
     lines = pagetext.split_lines(pagetext.joined(units))
     lo, hi, kept, truncated = _window(lines, view_range)
     last = lo + len(kept) - 1
-    index = [dict(lines=x["lines"], type=x["type"], src=x["src"]) for x in pagetext.line_index(units)
-             if x["lines"][1] >= lo and x["lines"][0] <= last]
     images = [{"ref": f"kb://img/{g['id']}", "name": g.get("name"), "type": g.get("type")}
               for g in meta["gallery"]]
     external = [{"ref": f"kb://ext/{i + 1}", "url": u} for i, u in enumerate(resolver.external)]
@@ -340,19 +337,15 @@ async def read_page(
     page.update(book=meta["book_name"], chapter=meta["chapter_name"] or None,
                 revision=meta["revision_count"])
     data = {"page": page, "text": "\n".join(kept), "first_line": lo, "last_line": last,
-            "total_lines": len(lines), "truncated": truncated, "blocks": index, "total_blocks": len(blocks),
-            "images": images, "external_images": external}
+            "total_lines": len(lines), "truncated": truncated, "images": images, "external_images": external}
     if truncated:
         data["next_view_range"] = [last + 1, min(last + 2000, len(lines))]
     head = [f"# {page['name']}  (page {page['id']}, rev {page['revision']}, editor {page['editor']})",
-            f"Book: {page['book']}" + (f" > {page['chapter']}" if page["chapter"] else "") + f" | {page['url']}",
+            f"Book: {page['book']}" + (f" > {page['chapter']}" if page["chapter"] else "") + f" | cite: {page['url']}",
             f"Page text, lines {lo}-{last} of {len(lines)} (line number, tab, then the line):", ""]
     text = "\n".join(head) + mdsource.numbered(kept, lo)
     if truncated:
         text += f"\n... truncated: {len(lines)} lines in total, continue with view_range={data['next_view_range']}"
-    if index:
-        text += "\n\nBlocks (lines · type · src to cite):\n" + "\n".join(
-            f"{x['lines'][0]}-{x['lines'][1]} · {x['type']} · {x['src']}" for x in index)
     return result(text, data)
 
 
@@ -370,7 +363,7 @@ def _window(lines: list[str], view_range: list[int] | None) -> tuple[int, int, l
     return lo, hi, kept, lo + len(kept) - 1 < hi
 
 
-def _read_markdown(meta: dict, blocks: list[Block], view_range: list[int] | None) -> CallToolResult:
+def _read_markdown(meta: dict, view_range: list[int] | None) -> CallToolResult:
     """read_page for a Markdown-editor page: its source with line numbers."""
     src = mdsource.view(meta["markdown"], meta["gallery"])
     lines = src.lines()
@@ -381,12 +374,11 @@ def _read_markdown(meta: dict, blocks: list[Block], view_range: list[int] | None
     page = {k: meta[k] for k in ("id", "name", "url", "link", "editor", "updated_at")}
     page.update(book=meta["book_name"], chapter=meta["chapter_name"] or None, revision=meta["revision_count"])
     data = {"page": page, "source": "\n".join(kept), "first_line": lo, "last_line": last,
-            "total_lines": total, "truncated": truncated, "sections": mdsource.sections(src, blocks),
-            "images": images, "external_images": external}
+            "total_lines": total, "truncated": truncated, "images": images, "external_images": external}
     if truncated:
         data["next_view_range"] = [last + 1, min(last + 2000, total)]
     head = [f"# {page['name']}  (page {page['id']}, rev {page['revision']}, editor markdown)",
-            f"Book: {page['book']}" + (f" > {page['chapter']}" if page["chapter"] else "") + f" | {page['url']}",
+            f"Book: {page['book']}" + (f" > {page['chapter']}" if page["chapter"] else "") + f" | cite: {page['url']}",
             f"Markdown source, lines {lo}-{last} of {total} (line number, tab, then the line):", ""]
     text = "\n".join(head) + mdsource.numbered(kept, lo)
     if truncated:

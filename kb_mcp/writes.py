@@ -29,14 +29,13 @@ from markdown_it import MarkdownIt
 from mdit_py_plugins.attrs import attrs_plugin
 
 from . import pagetext
-from .blocks import EMBED_TAGS, INCLUDE_RE, MEDIA_TAGS, PLUGIN_TAGS, Block, ImageResolver, clean_embed
+from .blocks import EMBED_TAGS, INCLUDE_RE, Block, ImageResolver, clean_embed
 from .pagetext import EditError
 
 DIFF_SIDE_LINES = 12
 DIFF_SIDE_CHARS = 1200
 DIFF_TOTAL_CHARS = 6000
 
-KEEP_RE = re.compile(r"^[ \t]*<!--\s*kb:keep\s+(\S+?)\s*-->[ \t]*$", re.M)
 REF_RE = re.compile(r"kb://(img|ext|upload)/([A-Za-z0-9]+)")
 TOKEN_IMG_RE = re.compile(r"kb://(drawio|obj)/([A-Za-z0-9]+)")
 MD_TOKEN_RE = re.compile(r"!\[[^\]\n]*\]\(kb://(drawio|obj)/([A-Za-z0-9]+)\)")
@@ -679,21 +678,11 @@ async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Imag
 
 
 async def plan_replace(page: dict, blocks: list[Block], content: str, images: Images) -> Plan:
-    """The whole new page text. Lines like <!-- kb:keep p12#bkmrk-x --> stand for
-    that block as it is. The change is applied as the line diff between the old
+    """The whole new page text. The change is applied as the line diff between the old
     and new text, so blocks whose lines are unchanged are written back as they are."""
     if not content.strip():
         raise EditError("bad_op", "the new content is empty")
-    left = list(blocks)
-
-    def keep(m):
-        b = next((b for b in left if b.src == m.group(1)), None)
-        if b is None:
-            raise EditError("block_not_found", f"<!-- kb:keep {m.group(1)} -->: no such block on this revision, "
-                                               "or it is kept twice; use the src from read_page")
-        left.remove(b)
-        return b.content
-    new_text = KEEP_RE.sub(keep, content).strip("\n")
+    new_text = content.strip("\n")
 
     units = pagetext.units_of(blocks)
     old_text = pagetext.joined(units)

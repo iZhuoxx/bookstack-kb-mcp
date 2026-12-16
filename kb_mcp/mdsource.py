@@ -37,15 +37,13 @@ from mdit_py_plugins.attrs import attrs_plugin
 
 from . import pagetext
 from .blocks import ImageResolver
-from .writes import (KEEP_RE, REF_RE, EditError, Images, Op, Plan, _cap, check_added, check_tokens, soup_of,
+from .writes import (REF_RE, EditError, Images, Op, Plan, _cap, check_added, check_tokens, soup_of,
                      text_diff)
 
 _md = MarkdownIt("commonmark", {"html": True}).enable("table").enable("strikethrough").use(attrs_plugin)
 
 MD_IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\(\s*<?([^\s)>]+)")             # ![alt](url "title")
 HTML_IMG_RE = re.compile(r"""<img\b[^>]*?\bsrc\s*=\s*(["'])(.*?)\1""", re.I | re.S)
-ATX_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*(?:#+[ \t]*)?$")
-FENCE_RE = re.compile(r"^ {0,3}(```|~~~)")
 
 
 @dataclass
@@ -100,29 +98,6 @@ def view(markdown: str, gallery: list[dict]) -> Source:
 
 def numbered(lines: list[str], first: int) -> str:
     return "\n".join(f"{n:>4}\t{ln}" for n, ln in enumerate(lines, first))
-
-
-def sections(src: Source, blocks: list) -> list[dict]:
-    """ATX headings with their line numbers, and the citation handle (src) of
-    the matching heading in the rendered page where one is found."""
-    heads = [b for b in blocks if b.type == "heading"]
-    out, k, fenced = [], 0, False
-    for n, line in enumerate(src.lines(), 1):
-        if FENCE_RE.match(line):
-            fenced = not fenced
-            continue
-        m = None if fenced else ATX_RE.match(line)
-        if not m:
-            continue
-        text = " ".join(m.group(2).split())
-        item = {"line": n, "heading": f"{m.group(1)} {text}"}
-        for j in range(k, len(heads)):
-            if heads[j].text == text:
-                item["src"] = heads[j].src
-                k = j + 1
-                break
-        out.append(item)
-    return out
 
 
 def images_on_page(src: Source) -> tuple[list[dict], list[dict]]:
@@ -239,9 +214,6 @@ async def plan_edit(page: dict, src: Source, ops: list[Op], images: Images) -> P
 
 
 async def plan_replace(page: dict, src: Source, content: str, images: Images) -> Plan:
-    if KEEP_RE.search(content):
-        raise EditError("bad_op", "this is a Markdown page: send its whole new source; <!-- kb:keep --> lines "
-                                  "are for block pages")
     if not content.strip():
         raise EditError("bad_op", "the new content is empty")
     return await _plan(page, src, content, images)

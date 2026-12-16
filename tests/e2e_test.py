@@ -18,7 +18,7 @@ from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from edit_test import block, line_of, line_text  # noqa: E402
+from edit_test import block, index_of, line_of, line_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 KEYS = json.loads((ROOT / "config/dev-mcp-keys.json").read_text())
@@ -83,6 +83,9 @@ async def main(mcp_url: str, with_webhook: bool):
         check("hybrid search: backup page ranks first", top["page_id"] == 6, json.dumps(top)[:300])
         check("search hits carry src handles", all(b["src"].startswith("p") for r in d["results"] for b in r["blocks"]))
         check("search text uses <source src> blocks", '<source src="p6#bkmrk-' in text)
+        check("every search hit carries its page url to cite, also in the text",
+              all("/books/" in r["url"] and "/page/" in r["url"] for r in d["results"]) and top["url"] in text,
+              json.dumps([r["url"] for r in d["results"]]))
         check("hybrid search used keyword+vector", set(top["matched_by"]) == {"keyword", "vector"}, str(top["matched_by"]))
 
         _, d, _ = await admin.call("kb_search", query="Which VLAN are PLCs on?", top_k=3)
@@ -109,24 +112,22 @@ async def main(mcp_url: str, with_webhook: bool):
 
         # --- read_page
         _, d, text = await admin.call("read_page", page_id=6)
-        types = [b["type"] for b in d["blocks"]]
+        types = [b["type"] for b in index_of(d)]
         check("read_page: page meta has revision and url", d["page"]["revision"] >= 1 and "/books/operations-manual/page/" in d["page"]["url"], json.dumps(d["page"]))
-        check("read_page: page text with line numbers and a blocks index",
+        check("read_page: page text with line numbers",
               d["first_line"] == 1 and d["last_line"] == d["total_lines"] == len(d["text"].split("\n"))
               and "   1\t## Backup schedule" in text, text[:300])
         check("read_page: heading/md/html/image types", {"heading", "md", "html", "image"} <= set(types), str(types))
         check("callout comes back as an html block",
-              block(d, '<p class="callout warning">')["type"] == "html", json.dumps(d["blocks"]))
+              block(d, '<p class="callout warning">')["type"] == "html", d["text"][:400])
         check("simple table comes back as a Markdown table", block(d, "| Backup type")["type"] == "md")
         code = block(d, "```bash")
         check("code block comes back as fenced Markdown", code["type"] == "md"
               and line_of(d, "```") == code["lines"][0] and code["lines"][1] > code["lines"][0])
         check("image shown as ![alt](kb://img/N)", block(d, "![")["type"] == "image"
               and line_text(d, "![") == "![Backup network overview](kb://img/1)", d["text"][-200:])
-        check("text form has the blocks index", "Blocks (lines · type · src to cite):" in text
-              and "1-1 · heading · p6#bkmrk-backup-schedule" in text, text[-600:])
-        check("no block ids or per-block content in read_page",
-              all(set(b) == {"lines", "type", "src"} for b in d["blocks"]), json.dumps(d["blocks"][:2]))
+        check("read_page has no block index; the text names the page url to cite",
+              "blocks" not in d and "Blocks (" not in text and f"cite: {d['page']['url']}" in text, text[:400])
 
         _, d, _ = await admin.call("read_page", url=f"{BOOKSTACK}/books/engineering-standards/page/tag-naming-convention")
         check("read_page by url (Markdown editor page)", d["page"]["id"] == 11 and d["page"]["editor"] == "markdown", json.dumps(d["page"]))
@@ -144,9 +145,9 @@ async def main(mcp_url: str, with_webhook: bool):
               block(d, "{{@6#")["type"] == "include" and line_text(d, "{{@6#").endswith("}}"), d["text"][-200:])
 
         _, d, _ = await admin.call("read_page", page_id=6, view_range=[1, 3])
-        check("view_range limits lines and blocks",
+        check("view_range limits lines",
               d["first_line"] == 1 and d["last_line"] == 3 and d["total_lines"] > 3
-              and [b["type"] for b in d["blocks"]] == ["heading", "md"], json.dumps(d)[:400])
+              and len(d["text"].split("\n")) == 3, json.dumps(d)[:400])
 
         r, _, text = await contractor.call("read_page", page_id=12)
         check("contractor read of restricted page -> page_not_found", r.is_error and "page_not_found" in text, text)
@@ -161,15 +162,15 @@ async def main(mcp_url: str, with_webhook: bool):
         # --- citations with the caller's own model (kb_cite)
         _, page6, _ = await admin.call("read_page", page_id=6)
         sched = block(page6, "All PLC programs")
-        answer = (f'PLC programs are backed up weekly <cite src="{sched["src"]}" q="backed up every Friday before 17:00">'
-                  f'on Fridays before 5 pm</cite>. They are kept forever '
-                  f'<cite src="{sched["src"]}" q="kept forever on tape">on tape</cite>. '
-                  f'Falcon access needs a badge <cite src="p12#bkmrk-site-access-for-proj" q="client badge">from the gatehouse</cite>.')
+        answer = ('PLC programs are backed up weekly <cite src="p6" q="backed up every Friday before 17:00">'
+                  'on Fridays before 5 pm</cite>. They are kept forever '
+                  '<cite src="p6" q="kept forever on tape">on tape</cite>. '
+                  'Falcon access needs a badge <cite src="p12#bkmrk-site-access-for-proj" q="client badge">from the gatehouse</cite>.')
         _, d, text = await admin.call("kb_cite", answer=answer)
         check("kb_cite: true quote accepted", len(d["citations"]) == 2 and d["citations"][0]["quote"].startswith("backed up"), json.dumps(d)[:400])
         check("kb_cite: invented quote rejected", any(x["reason"] == "quote_not_found" for x in d["rejected"]), json.dumps(d["rejected"]))
         c0 = d["citations"][0]
-        check("citation links to the exact paragraph", c0["url"].endswith("#" + sched["src"].split("#")[1]) and c0["link"].startswith(f"{BOOKSTACK}/link/6#"), json.dumps(c0))
+        check("a page-level cite (p6 + quote) links to the exact paragraph", c0["url"].endswith("#" + sched["src"].split("#")[1]) and c0["link"].startswith(f"{BOOKSTACK}/link/6#"), json.dumps(c0))
         check("text gets [n] markers", "[1]" in d["text"] and "<cite" not in d["text"], d["text"])
         _, d, _ = await contractor.call("kb_cite", answer=answer)
         check("kb_cite: contractor cannot cite a page they cannot see",
