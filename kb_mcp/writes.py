@@ -468,6 +468,8 @@ def _cap(text: str) -> str:
 # ---- atomic content ----------------------------------------------------------------
 DRAWIO_ID_RE = re.compile(r"""drawio-diagram\s*=\s*["']?([^"'\s>]*)""", re.I)
 HTML_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.I)
+MD_IMG_RE = re.compile(r"!\[[^\]\n]*\]\(\s*<?([^\s)>]+)[^)\n]*\)")
+IMG_SRC_RE = re.compile(r"""\bsrc\s*=\s*["']?([^"'\s>]+)""", re.I)
 
 
 def _token_key(tok: str) -> tuple[str, str]:
@@ -480,6 +482,12 @@ def _token_key(tok: str) -> tuple[str, str]:
     m = INCLUDE_RE.fullmatch(tok)
     if m:
         return "include", f"{m.group(1)}{m.group(2) or ''}"
+    m = MD_IMG_RE.fullmatch(tok)
+    if m:
+        return "image", m.group(1)
+    if tok.lower().startswith("<img"):
+        m = IMG_SRC_RE.search(tok)
+        return "image", m.group(1) if m else tok
     return "other", tok
 
 
@@ -492,6 +500,8 @@ def _label(tok: str) -> str:
         return f"embedded object kb://obj/{key}"
     if kind == "include":
         return f"page include {{{{@{key}}}}}"
+    if kind == "image":
+        return f"image {key if len(key) <= 70 else '…' + key[-67:]}"
     t = " ".join(tok.split())
     return t if len(t) <= 80 else t[:77] + "…"
 
@@ -501,7 +511,9 @@ async def check_tokens(before: str, after: str, images: Images) -> list[str]:
     diagrams and embedded objects, tokens that were never on the page, and
     includes of pages the caller cannot see. Returns what the change removes."""
     def tokens(text):
-        return [m.group(0) for m in pagetext.TOKEN_RE.finditer(text)] + HTML_IMG_TAG_RE.findall(CODE_RE.sub("", text))
+        found = [m.group(0) for m in pagetext.TOKEN_RE.finditer(text)]
+        rest = CODE_RE.sub("", pagetext.TOKEN_RE.sub("", text))
+        return found + [m.group(0) for m in MD_IMG_RE.finditer(rest)] + HTML_IMG_TAG_RE.findall(rest)
     old = Counter(_token_key(t) for t in tokens(before))
     new = Counter(_token_key(t) for t in tokens(after))
     for (kind, key), n in (new - old).items():

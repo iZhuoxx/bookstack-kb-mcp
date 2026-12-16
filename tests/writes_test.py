@@ -288,6 +288,13 @@ async def main():
           '<iframe src="https://evil' not in p.html and '&lt;iframe src="https://evil' in p.html, p.html)
     p = await plan(atoms, sr('<iframe allowfullscreen="" height="315" src="https://www.youtube.com/embed/old" '
                              'width="560"></iframe>\n\n', ""))
+    gal = [{"id": 4, "name": "a.png", "url": f"{ORIGIN}/uploads/images/gallery/a.png",
+            "path": "/uploads/images/gallery/a.png"}]
+    imgpage = {"id": 9, "editor": "wysiwyg", "raw_html": (
+        f'<p id="bkmrk-x">Text.</p><p id="bkmrk-i"><img src="{ORIGIN}/uploads/images/gallery/a.png" alt="A"></p>')}
+    p3 = await plan(imgpage, sr("\n\n![A](kb://img/4)", ""), gallery=gal)
+    check("a removed image is listed", p3.diff.startswith("Removes: image kb://img/4") and "<img" not in p3.html,
+          p3.diff[:200])
     check("a lone iframe can be deleted; the header lists it", "embed/old" not in p.html
           and p.diff.startswith("Removes: <iframe"), p.diff)
     html, _ = await writes.plan_create('# New\n\n<iframe src="https://www.youtube.com/embed/c"></iframe>\n', images(PAGE))
@@ -475,6 +482,12 @@ async def markdown_pages():
     check("md replace_page lists the diagram and include it removes",
           plan.diff.startswith("Removes: ") and "draw.io diagram" in plan.diff.split("\n")[0]
           and "{{@5#bkmrk-x}}" in plan.diff.split("\n")[0], plan.diff)
+    plan = await md_plan(page, replace=MD_SRC)
+    check("md replace with the stored addresses instead of kb:// refs removes nothing",
+          plan.markdown == MD_SRC and "Removes" not in plan.diff, plan.diff[:200])
+    plan = await md_plan(page, [sr(f"[![shot.png](kb://img/31)]({WIKI}/gallery/2026-12/shot.png)\n\n", "")])
+    check("md removed image is listed", plan.diff.startswith("Removes: image ") and "shot.png" in plan.diff.split("\n")[0],
+          plan.diff[:200])
     plan = await md_plan(page, [sr("{{@5#bkmrk-x}}\n\n", "")])
     check("md page include can be removed", "{{@5" not in plan.markdown and plan.diff.startswith("Removes:"), plan.diff)
     plan = await md_plan(page, [sr("{{@5#bkmrk-x}}", "{{@6}}")])

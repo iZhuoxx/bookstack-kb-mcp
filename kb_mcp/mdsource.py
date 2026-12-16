@@ -219,7 +219,7 @@ async def _plan(page: dict, src: Source, new_text: str, images: Images) -> Plan:
     new_real = await _unview(new_text, src, images)
     if src.crlf:
         new_real = new_real.replace("\r\n", "\n").replace("\n", "\r\n")
-    removed = await check_tokens(src.text, new_text, images)
+    removed = await check_tokens(old_real, new_real, images)     # real addresses: kb:// refs may be renumbered
     check(old_real, new_real, images)
     a, b = split_lines(src.text), split_lines(new_text)
     n_removed = added = 0

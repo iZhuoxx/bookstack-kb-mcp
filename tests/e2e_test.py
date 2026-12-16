@@ -17,6 +17,9 @@ import httpx2
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from edit_test import block, line_of, line_text  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 KEYS = json.loads((ROOT / "config/dev-mcp-keys.json").read_text())
 ADMIN_TOKEN = json.loads((ROOT / "config/.seed-admin-token.json").read_text())
@@ -108,17 +111,22 @@ async def main(mcp_url: str, with_webhook: bool):
         _, d, text = await admin.call("read_page", page_id=6)
         types = [b["type"] for b in d["blocks"]]
         check("read_page: page meta has revision and url", d["page"]["revision"] >= 1 and "/books/operations-manual/page/" in d["page"]["url"], json.dumps(d["page"]))
+        check("read_page: page text with line numbers and a blocks index",
+              d["first_line"] == 1 and d["last_line"] == d["total_lines"] == len(d["text"].split("\n"))
+              and "   1\t## Backup schedule" in text, text[:300])
         check("read_page: heading/md/html/image types", {"heading", "md", "html", "image"} <= set(types), str(types))
-        callout = [b for b in d["blocks"] if b["type"] == "html"]
-        check("callout comes back as an html block", any('class="callout warning"' in b["content"] for b in callout))
-        md_table = [b for b in d["blocks"] if b["type"] == "md" and b["content"].startswith("| Backup type")]
-        check("simple table comes back as a Markdown table", bool(md_table))
-        code = [b for b in d["blocks"] if b["content"].startswith("```bash")]
-        check("code block comes back as fenced Markdown", bool(code))
-        img = [b for b in d["blocks"] if b["type"] == "image"]
-        check("image shown as ![alt](kb://img/N)", img and img[0]["content"] == "![Backup network overview](kb://img/1)",
-              str(img))
-        check("text form has block headers", "[b1 · heading · p6#bkmrk-backup-schedule]" in text, text[:200])
+        check("callout comes back as an html block",
+              block(d, '<p class="callout warning">')["type"] == "html", json.dumps(d["blocks"]))
+        check("simple table comes back as a Markdown table", block(d, "| Backup type")["type"] == "md")
+        code = block(d, "```bash")
+        check("code block comes back as fenced Markdown", code["type"] == "md"
+              and line_of(d, "```") == code["lines"][0] and code["lines"][1] > code["lines"][0])
+        check("image shown as ![alt](kb://img/N)", block(d, "![")["type"] == "image"
+              and line_text(d, "![") == "![Backup network overview](kb://img/1)", d["text"][-200:])
+        check("text form has the blocks index", "Blocks (lines · type · src to cite):" in text
+              and "1-1 · heading · p6#bkmrk-backup-schedule" in text, text[-600:])
+        check("no block ids or per-block content in read_page",
+              all(set(b) == {"lines", "type", "src"} for b in d["blocks"]), json.dumps(d["blocks"][:2]))
 
         _, d, _ = await admin.call("read_page", url=f"{BOOKSTACK}/books/engineering-standards/page/tag-naming-convention")
         check("read_page by url (Markdown editor page)", d["page"]["id"] == 11 and d["page"]["editor"] == "markdown", json.dumps(d["page"]))
@@ -127,16 +135,18 @@ async def main(mcp_url: str, with_webhook: bool):
               d.get("source", "")[:200])
 
         _, d, _ = await admin.call("read_page", page_id=10)
-        t10 = {b["type"]: b for b in d["blocks"]}
-        check("merged-cell table is an html block", "html" in t10 and "colspan" in t10["html"]["content"])
-        check("draw.io diagram is a read-only drawio block", "drawio" in t10 and not t10["drawio"]["editable"])
+        check("merged-cell table is an html block", block(d, "<tr><td colspan")["type"] == "html", d["text"])
+        check("draw.io diagram is a drawio block shown as a kb://drawio/N token",
+              block(d, "![draw.io")["type"] == "drawio" and "](kb://drawio/" in line_text(d, "![draw.io"), d["text"])
 
         _, d, _ = await admin.call("read_page", page_id=7)
-        inc = [b for b in d["blocks"] if b["type"] == "include"]
-        check("page include is read-only and not expanded", inc and not inc[0]["editable"] and inc[0]["content"].startswith("{{@6#"), str(inc))
+        check("page include is an include block, not expanded",
+              block(d, "{{@6#")["type"] == "include" and line_text(d, "{{@6#").endswith("}}"), d["text"][-200:])
 
         _, d, _ = await admin.call("read_page", page_id=6, view_range=[1, 3])
-        check("view_range limits blocks", [b["id"] for b in d["blocks"]] == ["b1", "b2", "b3"], str([b["id"] for b in d["blocks"]]))
+        check("view_range limits lines and blocks",
+              d["first_line"] == 1 and d["last_line"] == 3 and d["total_lines"] > 3
+              and [b["type"] for b in d["blocks"]] == ["heading", "md"], json.dumps(d)[:400])
 
         r, _, text = await contractor.call("read_page", page_id=12)
         check("contractor read of restricted page -> page_not_found", r.is_error and "page_not_found" in text, text)
@@ -150,7 +160,7 @@ async def main(mcp_url: str, with_webhook: bool):
 
         # --- citations with the caller's own model (kb_cite)
         _, page6, _ = await admin.call("read_page", page_id=6)
-        sched = next(b for b in page6["blocks"] if b["content"].startswith("All PLC programs"))
+        sched = block(page6, "All PLC programs")
         answer = (f'PLC programs are backed up weekly <cite src="{sched["src"]}" q="backed up every Friday before 17:00">'
                   f'on Fridays before 5 pm</cite>. They are kept forever '
                   f'<cite src="{sched["src"]}" q="kept forever on tape">on tape</cite>. '

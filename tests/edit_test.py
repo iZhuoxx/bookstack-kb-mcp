@@ -94,10 +94,22 @@ def bs_page(pid: int) -> dict:
     return httpx.get(f"{API}/pages/{pid}", headers=BS_AUTH).json()
 
 
-def block(d: dict, startswith: str) -> dict:
-    if "blocks" not in d:
+def line_of(d: dict, startswith: str) -> int:
+    """Line number (1-based) of the first line of the page text that starts with startswith."""
+    if "text" not in d:
         raise AssertionError(f"read_page failed: {json.dumps(d)[:300]}")
-    return next(b for b in d["blocks"] if b["content"].startswith(startswith))
+    lines = d["text"].split("\n")
+    return d["first_line"] + next(i for i, ln in enumerate(lines) if ln.startswith(startswith))
+
+
+def block(d: dict, startswith: str) -> dict:
+    """The read_page block index entry (lines, type, src) of the block holding that line."""
+    n = line_of(d, startswith)
+    return next(b for b in d["blocks"] if b["lines"][0] <= n <= b["lines"][1])
+
+
+def line_text(d: dict, startswith: str) -> str:
+    return next(ln for ln in d["text"].split("\n") if ln.startswith(startswith))
 
 
 def remove_test_pages(ids: list[int]) -> None:
@@ -155,7 +167,7 @@ async def run(mcp_url: str, created: list[int]):
         _, page, text = await admin.call("read_page", page_id=pid)
         img = [b for b in page["blocks"] if b["type"] == "image"]
         check("create_page: staged image uploaded to the new page's gallery",
-              img and img[0]["content"].startswith("![Coffee machine](kb://img/"), json.dumps(page["blocks"])[:400])
+              img and "![Coffee machine](kb://img/" in page["text"], page.get("text", "")[:400])
         rev = page["page"]["revision"]
         steps = block(page, "1. Empty")
         notes = block(page, "Descale")
@@ -163,8 +175,7 @@ async def run(mcp_url: str, created: list[int]):
         # ---- edit_page accepted
         n0 = len(asker.messages)
         _, d, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
-                                      ops=[{"op": "str_replace", "block": steps["id"], "old": "twice",
-                                            "new": "three times"}])
+                                      ops=[{"op": "str_replace", "old": "twice", "new": "three times"}])
         check("edit_page accepted: saved with a new revision and change_id",
               d.get("status") == "saved" and d.get("revision", 0) > rev and d.get("change_id"), json.dumps(d))
         msg = asker.messages[-1] if len(asker.messages) > n0 else ""
@@ -179,17 +190,19 @@ async def run(mcp_url: str, created: list[int]):
         steps2 = block(page2, "1. Empty")
         check("edit keeps the block's anchor (citations still land)", steps2["src"] == steps["src"],
               f"{steps['src']} -> {steps2['src']}")
-        check("edited text is in the page", "three times" in steps2["content"])
+        check("edited text is in the page", "three times" in page2["text"])
         _, s, _ = await admin.call("kb_search", query="cleaning cycle three times coffee", top_k=3)
         hit = [x for x in s["results"] if x["page_id"] == pid]
         check("index is updated right after the save",
               hit and "three times" in json.dumps(hit) and d.get("indexed") is True, json.dumps(s)[:300])
         rev = page2["page"]["revision"]
+        notes_text = line_text(page2, "Descale")
+        delete_notes = [{"op": "str_replace", "old": notes_text, "new": ""}]
 
         # ---- declined
         asker.answer = "decline"
         _, d, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
-                                      ops=[{"op": "delete", "block": notes["id"]}])
+                                      ops=delete_notes)
         asker.answer = "accept"
         check("declined: status declined, not an error", d.get("status") == "declined", json.dumps(d))
         check("declined: page unchanged", bs_page(pid)["revision_count"] == rev)
@@ -197,37 +210,42 @@ async def run(mcp_url: str, created: list[int]):
         # ---- checks that stop before asking
         n0 = len(asker.messages)
         r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev - 1,
-                                      ops=[{"op": "delete", "block": notes["id"]}])
+                                      ops=delete_notes)
         check("stale base_revision -> revision_conflict", r.is_error and "revision_conflict" in text, text)
         r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
-                                      ops=[{"op": "str_replace", "block": notes["id"], "old": "banana", "new": "x"}])
+                                      ops=[{"op": "str_replace", "old": "banana", "new": "x"}])
         check("str_replace with unknown text -> no_match", r.is_error and "no_match" in text, text)
         r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
-                                      ops=[{"op": "str_replace", "block": notes["id"], "old": "the", "new": "a"}])
+                                      ops=[{"op": "str_replace", "old": "the", "new": "a"}])
         check("str_replace with repeated text -> multiple_matches", r.is_error and "multiple_matches" in text, text)
         r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
-                                      ops=[{"op": "insert", "block": notes["id"],
-                                            "content": "![x](https://example.com/x.png)"}])
+                                      ops=[{"op": "insert", "line": 1,
+                                            "content": "\n![x](https://example.com/x.png)"}])
         check("image from outside BookStack -> unknown_image", r.is_error and "unknown_image" in text, text)
         r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
-                                      ops=[{"op": "delete", "block": "b99"}])
-        check("unknown block id -> block_not_found", r.is_error and "block_not_found" in text, text)
+                                      ops=[{"op": "insert", "line": 9999, "content": "x"}])
+        check("insert past the end -> bad_op", r.is_error and "bad_op" in text, text)
 
         _, p7, _ = await admin.call("read_page", page_id=7)
-        inc = next(b for b in p7["blocks"] if b["type"] == "include")
+        inc = line_text(p7, "{{@")
         r, _, text = await admin.call("edit_page", page_id=7, base_revision=p7["page"]["revision"],
-                                      ops=[{"op": "replace", "block": inc["id"], "content": "plain"}])
-        check("read-only include block -> readonly_block", r.is_error and "readonly_block" in text, text)
-        r, _, text = await admin.call("replace_page", page_id=7, base_revision=p7["page"]["revision"],
-                                      content="# Only this\n\nNew text " * 20)
-        check("replace_page must keep read-only blocks -> readonly_block", r.is_error and "readonly_block" in text, text)
+                                      ops=[{"op": "str_replace", "old": inc, "new": "{{@99999}}"}])
+        check("include of a page that does not exist -> include_not_visible",
+              r.is_error and "include_not_visible" in text, text)
 
         _, p6, _ = await admin.call("read_page", page_id=6)
-        callout = next(b for b in p6["blocks"] if b["type"] == "html")
+        callout = line_text(p6, '<p class="callout')
         r, _, text = await admin.call("edit_page", page_id=6, base_revision=p6["page"]["revision"],
-                                      ops=[{"op": "replace", "block": callout["id"], "content": "Plain words"}])
-        check("Markdown sent to an html block -> format_mismatch", r.is_error and "format_mismatch" in text, text)
+                                      ops=[{"op": "str_replace", "old": callout, "new": callout[:-4]}])
+        check("HTML cut in half -> unbalanced_html", r.is_error and "unbalanced_html" in text, text)
         check("none of these asked the person", len(asker.messages) == n0, str(len(asker.messages) - n0))
+        asker.answer = "decline"
+        r, d, text = await admin.call("replace_page", page_id=7, base_revision=p7["page"]["revision"],
+                                      content="# Only this\n\nNew text.")
+        asker.answer = "accept"
+        check("replace_page that drops an include: the confirmation lists it (declined here)",
+              d.get("status") == "declined" and asker.messages[-1].split("\n\n")[1].startswith("Removes: ")
+              and "page include {{@" in asker.messages[-1], asker.messages[-1][:400])
         asker.answer = "decline"
         r, d, text = await admin.call("replace_page", page_id=pid, base_revision=rev, content="Short.")
         asker.answer = "accept"
@@ -237,8 +255,7 @@ async def run(mcp_url: str, created: list[int]):
         # ---- replace_page with keep markers
         _, page, _ = await admin.call("read_page", page_id=pid)
         rev = page["page"]["revision"]
-        ids = [b["id"] for b in page["blocks"]]
-        keep = "\n".join(f"<!-- kb:keep {i} -->" for i in ids[:4])
+        keep = "\n\n".join(f"<!-- kb:keep {b['src']} -->" for b in page["blocks"][:4])
         new_content = (f"{keep}\n\n## Notes\n\nDescale the machine every two weeks. Use only the approved "
                        "descaler from the store. Log each descale in the maintenance book.\n")
         _, d, text = await admin.call("replace_page", page_id=pid, base_revision=rev, content=new_content)
@@ -250,8 +267,8 @@ async def run(mcp_url: str, created: list[int]):
         _, after, _ = await admin.call("read_page", page_id=pid)
         check("kept blocks keep their anchors",
               [b["src"] for b in after["blocks"][:4]] == [b["src"] for b in page["blocks"][:4]])
-        notes_h = next(b for b in after["blocks"] if b["content"] == "## Notes")
-        old_notes_h = next(b for b in page["blocks"] if b["content"] == "## Notes")
+        notes_h = block(after, "## Notes")
+        old_notes_h = block(page, "## Notes")
         check("rewritten block with unchanged text gets its old anchor back", notes_h["src"] == old_notes_h["src"],
               f"{old_notes_h['src']} -> {notes_h['src']}")
 
@@ -259,7 +276,7 @@ async def run(mcp_url: str, created: list[int]):
         _, d, text = await admin.call("undo_change", change_id=replace_id)
         check("undo_change: undone", d.get("status") == "undone", text)
         _, back, _ = await admin.call("read_page", page_id=pid)
-        check("undo restores the content", [b["content"] for b in back["blocks"]] == [b["content"] for b in page["blocks"]])
+        check("undo restores the content", back["text"] == page["text"], back["text"][:300])
         r, _, text = await admin.call("undo_change", change_id=replace_id)
         check("undo twice -> not_undoable", r.is_error and "not_undoable" in text, text)
         r, _, text = await admin.call("undo_change", change_id=edit1)
@@ -269,7 +286,8 @@ async def run(mcp_url: str, created: list[int]):
         # undo_conflict: someone edits in BookStack after the AI save
         rev = back["page"]["revision"]
         _, d, _ = await admin.call("edit_page", page_id=pid, base_revision=rev,
-                                   ops=[{"op": "insert", "block": notes["id"], "content": "Tip: keep spare filters."}])
+                                   ops=[{"op": "insert", "line": back["total_lines"],
+                                         "content": "\nTip: keep spare filters."}])
         tip_change = d.get("change_id")
         raw = bs_page(pid)
         httpx.put(f"{API}/pages/{pid}", headers=BS_AUTH,
@@ -299,14 +317,14 @@ async def run(mcp_url: str, created: list[int]):
     # ---- client without confirmation boxes
     async with Agent(mcp_url, KEYS["agent-admin"], None, EMPLOYEE) as plain:
         r, _, text = await plain.call("edit_page", page_id=pid, base_revision=rev,
-                                      ops=[{"op": "insert", "block": "b1", "content": "Should not be saved."}])
+                                      ops=[{"op": "insert", "line": 1, "content": "\nShould not be saved."}])
         check("client without elicitation -> confirmation_unavailable", r.is_error and "confirmation_unavailable" in text, text)
         check("... and nothing written", bs_page(pid)["revision_count"] == rev)
 
     # ---- client_approval key (client asks before every call itself)
     async with Agent(mcp_url, KEYS["agent-approval"], None, EMPLOYEE) as lc:
         _, d, text = await lc.call("edit_page", page_id=pid, base_revision=rev,
-                                   ops=[{"op": "insert", "block": "b2", "content": "Added through a client_approval key."}])
+                                   ops=[{"op": "insert", "line": 1, "content": "\nAdded through a client_approval key."}])
         check("client_approval key: saved without a server-side box", d.get("status") == "saved", text)
         approval_change = d.get("change_id")
         rev = d.get("revision", rev)
@@ -314,7 +332,7 @@ async def run(mcp_url: str, created: list[int]):
     # ---- contractor may read the page but not edit it in BookStack
     async with Agent(mcp_url, KEYS["agent-contractor"], Asker(), "casey@example.com") as contractor:
         r, _, text = await contractor.call("edit_page", page_id=pid, base_revision=rev,
-                                           ops=[{"op": "insert", "block": "b2", "content": "Contractor text."}])
+                                           ops=[{"op": "insert", "line": 1, "content": "\nContractor text."}])
         check("account without edit rights -> not_permitted after the answer", r.is_error and "not_permitted" in text, text)
         r, _, text = await contractor.call("undo_change", change_id=approval_change)
         check("other key cannot undo -> change_not_found", r.is_error and "change_not_found" in text, text)
@@ -328,15 +346,14 @@ async def run(mcp_url: str, created: list[int]):
                           elicitation_callback=modern_asker) as client:
             check("modern client negotiated 2026-07-28", client.protocol_version == "2026-07-28", client.protocol_version)
             r = await client.call_tool("edit_page", {"page_id": pid, "base_revision": rev,
-                                                     "ops": [{"op": "insert", "block": "b2",
-                                                              "content": "Added over the new protocol."}]})
+                                                     "ops": [{"op": "insert", "line": 1, "content": "\nAdded over the new protocol."}]})
             d = r.structured_content or {}
             check("modern protocol: asked once, then saved", d.get("status") == "saved" and len(modern_asker.messages) == 1,
                   json.dumps(d)[:300] + f" asked={len(modern_asker.messages)}")
             rev = d.get("revision", rev)
             modern_asker.answer = "decline"
             r = await client.call_tool("edit_page", {"page_id": pid, "base_revision": rev,
-                                                     "ops": [{"op": "insert", "block": "b2", "content": "Nope."}]})
+                                                     "ops": [{"op": "insert", "line": 1, "content": "\nNope."}]})
             check("modern protocol: decline -> declined", (r.structured_content or {}).get("status") == "declined",
                   str(r.structured_content))
     except Exception as e:
