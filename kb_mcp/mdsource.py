@@ -16,7 +16,8 @@ with the same rules as block edits:
     <object>/<embed>,
   - new images only from BookStack (kb://img/N, or kb://upload/... from
     upload_image),
-  - draw.io diagrams and {{@...}} page includes unchanged.
+  - draw.io diagrams may be moved or removed, not added or copied; a page
+    include may point only at a page the caller can see.
 
 Image addresses in the source are shown as kb:// references (kb://img/N for
 images in BookStack's gallery, kb://ext/N for others) and turned back into the
@@ -26,17 +27,20 @@ from __future__ import annotations
 
 import difflib
 import re
-from collections import Counter
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 from markdown_it import MarkdownIt
 
-from .blocks import INCLUDE_RE, ImageResolver
-from .writes import KEEP_RE, REF_RE, EditError, Images, Op, Plan, _cap, check_added, soup_of
+from mdit_py_plugins.attrs import attrs_plugin
 
-_md = MarkdownIt("commonmark", {"html": True}).enable("table").enable("strikethrough")
+from . import pagetext
+from .blocks import ImageResolver
+from .writes import (KEEP_RE, REF_RE, EditError, Images, Op, Plan, _cap, check_added, check_tokens, soup_of,
+                     text_diff)
+
+_md = MarkdownIt("commonmark", {"html": True}).enable("table").enable("strikethrough").use(attrs_plugin)
 
 MD_IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\(\s*<?([^\s)>]+)")             # ![alt](url "title")
 HTML_IMG_RE = re.compile(r"""<img\b[^>]*?\bsrc\s*=\s*(["'])(.*?)\1""", re.I | re.S)
@@ -138,9 +142,6 @@ def apply_ops(text: str, ops: list[Op]) -> str:
     if not ops:
         raise EditError("no_ops", "pass at least one op")
     for i, op in enumerate(ops, 1):
-        if op.block:
-            raise EditError("bad_op", f"op {i}: this is a Markdown page; ops work on its source, not on blocks "
-                                      "(str_replace with old/new, or insert with line)")
         if op.op == "str_replace":
             if not op.old or op.new is None:
                 raise EditError("bad_op", f"op {i}: str_replace needs old (not empty) and new")
@@ -151,22 +152,25 @@ def apply_ops(text: str, ops: list[Op]) -> str:
             if n > 1:
                 raise EditError("multiple_matches", f"op {i}: the old text appears {n} times in the page source; "
                                                     "include more surrounding text")
+            at = text.index(op.old)
+            pagetext.guard(text, at, at + len(op.old), f"op {i}: the old text")
             text = text.replace(op.old, op.new, 1)
         elif op.op == "insert":
             if op.line is None:
-                raise EditError("bad_op", f"op {i}: insert on a Markdown page needs line "
-                                          "(insert after that line; 0 = top of the page)")
+                raise EditError("bad_op", f"op {i}: insert needs line (insert after that line; 0 = top of the page)")
             if not op.content:
                 raise EditError("bad_op", f"op {i}: insert needs content")
             body = split_lines(text)
             if not 0 <= op.line <= len(body):
                 raise EditError("bad_op", f"op {i}: line {op.line} is outside the page (it has {len(body)} lines)")
+            at = min(sum(len(x) + 1 for x in body[:op.line]), len(text))
+            pagetext.guard(text, at, at, f"op {i}: line {op.line}")
             new = op.content[:-1] if op.content.endswith("\n") else op.content
             body = body[:op.line] + new.split("\n") + body[op.line:]
             text = "\n".join(body) + ("\n" if text.endswith("\n") or text == "" else "")
         else:
-            raise EditError("bad_op", f"op {i}: {op.op} works on block pages; on a Markdown page use str_replace "
-                                      "(new \"\" removes text) or insert with line")
+            raise EditError("bad_op", f"op {i}: unknown op {op.op}; use str_replace (new \"\" removes text) "
+                                      "or insert with line")
     return text
 
 
@@ -193,12 +197,6 @@ def _render(markdown: str) -> BeautifulSoup:
     return soup_of(_md.render(markdown))
 
 
-def _readonly(markdown: str, soup: BeautifulSoup) -> Counter:
-    parts = Counter(m.group(0) for m in INCLUDE_RE.finditer(markdown))
-    parts.update(str(el) for el in soup.body.find_all(attrs={"drawio-diagram": True}))
-    return parts
-
-
 def check(old: str, new: str, images: Images) -> None:
     """Refuse a new source that adds anything a block edit would not allow."""
     before, after = _render(old), _render(new)
@@ -211,27 +209,9 @@ def check(old: str, new: str, images: Images) -> None:
             continue
         raise EditError("unknown_image", f"image {s[:80]} is not in BookStack; add it with upload_image and "
                                          "use the kb://upload/ ref")
-    if _readonly(old, before) != _readonly(new, after):
-        raise EditError("readonly_block", "draw.io diagrams and page includes ({{@...}}) cannot be added, changed "
-                                          "or removed here; edit them in BookStack")
 
 
-def diff(old: str, new: str) -> str:
-    """Line diff of the source: changed lines with - / +, one line of context,
-    each hunk headed by the line number it starts at in the source as read."""
-    a, b = split_lines(old), split_lines(new)
-    out: list[str] = []
-    for group in difflib.SequenceMatcher(None, a, b, autojunk=False).get_grouped_opcodes(1):
-        out.append(f"… line {group[0][1] + 1}")
-        for tag, i1, i2, j1, j2 in group:
-            if tag == "equal":
-                out += ["  " + x for x in a[i1:i2]]
-                continue
-            out += ["- " + x for x in a[i1:i2]]
-            out += ["+ " + x for x in b[j1:j2]]
-    if not out and old != new:
-        out.append("(only line endings or the final newline change)")
-    return "\n".join(out) or "(no change to the content)"
+diff = text_diff
 
 
 async def _plan(page: dict, src: Source, new_text: str, images: Images) -> Plan:
@@ -239,16 +219,19 @@ async def _plan(page: dict, src: Source, new_text: str, images: Images) -> Plan:
     new_real = await _unview(new_text, src, images)
     if src.crlf:
         new_real = new_real.replace("\r\n", "\n").replace("\n", "\r\n")
+    removed = await check_tokens(src.text, new_text, images)
     check(old_real, new_real, images)
     a, b = split_lines(src.text), split_lines(new_text)
-    removed = added = 0
+    n_removed = added = 0
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         if tag != "equal":
-            removed += i2 - i1
+            n_removed += i2 - i1
             added += j2 - j1
-    stats = {"lines_before": len(a), "lines_after": len(b), "lines_removed": removed, "lines_added": added}
-    return Plan(page["id"], "markdown", None, new_real, _cap(diff(src.text, new_text)), stats,
-                images.used_uploads)
+    stats = {"lines_before": len(a), "lines_after": len(b), "lines_removed": n_removed, "lines_added": added}
+    shown = text_diff(src.text, new_text)
+    if removed:
+        shown = "Removes: " + "; ".join(removed) + "\n\n" + shown
+    return Plan(page["id"], "markdown", None, new_real, _cap(shown), stats, images.used_uploads)
 
 
 async def plan_edit(page: dict, src: Source, ops: list[Op], images: Images) -> Plan:

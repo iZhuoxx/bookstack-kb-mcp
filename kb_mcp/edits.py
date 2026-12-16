@@ -156,14 +156,25 @@ def _uploads(w: Who) -> dict[str, dict]:
     return store.setdefault((w.cred.name, w.employee), {})
 
 
-async def _images(bs: BookStack, meta: dict, resolver, page_html: str, w: Who) -> writes.Images:
+def _page_visible(bs: BookStack):
+    """Can this account see the page? (A page include may only point at one it can.)"""
+    async def visible(page_id: int) -> bool:
+        try:
+            await bs.page(page_id)
+            return True
+        except BookStackError:
+            return False
+    return visible
+
+
+async def _images(bs: BookStack, meta: dict, resolver, page: dict, w: Who) -> writes.Images:
     async def lookup(image_id: int):
         try:
             return await bs.get(f"image-gallery/{image_id}")
         except BookStackError:
             return None
-    return writes.Images(meta["gallery"], resolver, lookup, set(_uploads(w)), page_html,
-                         st().s.embed_sources, bs.public_url)
+    return writes.Images(meta["gallery"], resolver, lookup, set(_uploads(w)), page.get("raw_html", ""),
+                         st().s.embed_sources, bs.public_url, page["id"], _page_visible(bs))
 
 
 async def _push_uploads(bs: BookStack, page_id: int, keys: list[str], w: Who) -> dict[str, str]:
@@ -263,35 +274,30 @@ def _log_fields(row: dict) -> dict:
 
 # ---- edit_page ---------------------------------------------------------------------
 class EditOp(BaseModel):
-    op: Literal["replace", "insert", "delete", "str_replace"] = Field(description=(
-        "Block pages: replace (new content for the block), insert (new block(s) after/before the block), "
-        "delete (remove the block) or str_replace (one exact piece of text inside the block). "
-        "Markdown pages: str_replace (exact text of the source, unique in it; new \"\" removes it) or "
-        "insert (lines after source line `line`)."))
-    block: str | None = Field(None, pattern=r"^b\d+$", description=(
-        "Block pages only: block id from read_page, e.g. b7. Leave out on Markdown pages."))
-    line: int | None = Field(None, ge=0, description=(
-        "Markdown pages, insert only: insert after this source line from read_page (0 = top of the page)."))
-    position: Literal["after", "before"] = Field("after", description="Block pages, insert only.")
-    content: str | None = Field(None, description=(
-        "replace/insert. Block pages: Markdown, or HTML for an html block (keep its HTML layout). "
-        "Markdown pages: the source lines to insert, as they should appear. "
-        "Images: ![alt](kb://img/N) for existing ones, kb://upload/... from upload_image for new ones."))
+    op: Literal["str_replace", "insert"] = Field(description=(
+        "str_replace: swap one exact, unique piece of the page text (it may span several blocks or lines; "
+        "new \"\" removes it). insert: add lines after line `line`."))
     old: str | None = Field(None, description=(
-        "str_replace: exact text, unique in the block (block pages) or in the whole source (Markdown pages); "
-        "copy it without read_page's line numbers."))
+        "str_replace: exact text of the page as read_page shows it, without the line numbers; unique on the page."))
     new: str | None = Field(None, description="str_replace: what replaces it.")
+    line: int | None = Field(None, ge=0, description=(
+        "insert: insert after this line (0 = top of the page). Line numbers count the page as left by the "
+        "ops before."))
+    content: str | None = Field(None, description=(
+        "insert: the lines to add, in the page's format (enhanced Markdown on block pages, the page's own "
+        "Markdown on Markdown pages). Images: ![alt](kb://img/N) for existing ones, kb://upload/... from "
+        "upload_image for new ones."))
 
 
 def _ops(ops: list[EditOp]) -> list[writes.Op]:
-    return [writes.Op(o.op, o.block, o.position, o.content, o.old, o.new, o.line) for o in ops]
+    return [writes.Op(o.op, o.old, o.new, o.line, o.content) for o in ops]
 
 
 async def _plan_edit(w: Who, page_id: int, base_revision: int, ops: list[EditOp]):
     bs = st().bs(w.cred)
     page, meta, blocks, resolver = await _load(bs, page_id)
     _version_check(page, base_revision)    # first: ops refer to the revision that was read
-    images = await _images(bs, meta, resolver, page.get("raw_html", ""), w)
+    images = await _images(bs, meta, resolver, page, w)
     if meta["editor"] == "markdown":
         src = mdsource.view(page.get("markdown") or "", meta["gallery"])
         plan = await mdsource.plan_edit(page, src, _ops(ops), images)
@@ -311,20 +317,22 @@ async def confirm_edit(page_id: int, base_revision: int, ops: list[EditOp], ctx:
 
 @mcp.tool(description=(
     "Change a knowledge base page. Read the page with read_page first and pass its revision as base_revision. "
-    "Block pages (editor wysiwyg): ops refer to block ids (b1, b2...) of that revision: replace, insert "
-    "(after/before), delete or str_replace (exact, unique text inside one block). md and heading blocks take "
-    "Markdown; html blocks take HTML; media blocks take one <iframe>, <video> or <audio> element whose source is "
-    "on the server's allowed list (ALLOWED_IFRAME_SOURCES, as in BookStack). To add a video or iframe, insert "
-    "that element alone on its own line (same allowed list). Read-only blocks (drawio, include) cannot be changed. "
-    "New scripts, styles, forms, event handlers and javascript: links are refused, never silently removed.\n"
-    "Markdown pages (editor markdown): read_page shows the Markdown source with line numbers, and ops edit that "
-    "source like a text editor: str_replace (old: exact text, unique in the source; new \"\" removes it) or "
-    "insert (content goes after source line `line`; 0 = top). No block ids. Ops apply in order, and line numbers "
-    "count the source as left by the ops before. Lines you do not touch are kept exactly. Raw HTML in the source "
-    "is fine, but new scripts, styles, event handlers, embeds from sources off the allowed list and images from "
-    "outside BookStack are refused, and draw.io diagrams and {{@...}} includes must stay unchanged.\n"
-    "The person is shown the change and must agree in their chat app before anything is written; if they "
-    "decline, status is declined and nothing changed. Returns change_id for undo_change."))
+    "read_page shows the page as numbered lines of text, and ops edit that text like a text editor: "
+    "str_replace (old: exact text, unique on the page, which may span blocks; new \"\" removes it) or insert "
+    "(content goes after line `line`; 0 = top). Ops apply in order, each on the text left by the ops before. "
+    "Text you do not touch is kept exactly.\n"
+    "Block pages (editor wysiwyg): the text is enhanced Markdown (links may carry {target=\"_blank\"}; <u>, "
+    "<mark>, <sub>, <sup> and <span style=\"color: ...\"> are kept), with blocks that Markdown cannot hold "
+    "shown as HTML; keep HTML as HTML. Images (![alt](kb://img/N)), draw.io diagrams (kb://drawio/N), "
+    "embedded objects (kb://obj/N), page includes ({{@page#anchor}}) and <iframe>/<video>/<audio> embeds are "
+    "atomic: move or remove them whole, never cut into one. A diagram or object cannot be added or copied; an "
+    "include may point only at a page you can see; a new embed needs a source on the server's allowed list "
+    "(ALLOWED_IFRAME_SOURCES, as in BookStack).\n"
+    "Markdown pages (editor markdown): the text is the page's own Markdown source. The same rules apply.\n"
+    "New scripts, styles, forms, event handlers and javascript: links are refused, never silently removed. "
+    "The person is shown the change (including anything it removes) and must agree in their chat app before "
+    "anything is written; if they decline, status is declined and nothing changed. Returns change_id for "
+    "undo_change."))
 async def edit_page(
     page_id: int,
     base_revision: Annotated[int, Field(description="The page revision you read (read_page page.revision).")],
@@ -348,7 +356,7 @@ async def _plan_replace(w: Who, page_id: int, base_revision: int, content: str):
     bs = st().bs(w.cred)
     page, meta, blocks, resolver = await _load(bs, page_id)
     _version_check(page, base_revision)
-    images = await _images(bs, meta, resolver, page.get("raw_html", ""), w)
+    images = await _images(bs, meta, resolver, page, w)
     if meta["editor"] == "markdown":
         src = mdsource.view(page.get("markdown") or "", meta["gallery"])
         plan = await mdsource.plan_replace(page, src, content, images)
@@ -368,13 +376,12 @@ async def confirm_replace(page_id: int, base_revision: int, content: str, ctx: C
 
 @mcp.tool(description=(
     "Rewrite a whole page (for restructuring; prefer edit_page for local changes). Pass the revision you read "
-    "as base_revision. The person must agree in their chat app before anything is written.\n"
-    "Block pages (editor wysiwyg): content is the full new page in Markdown. Keep a block unchanged, including "
-    "every read-only block, with a line <!-- kb:keep bN --> where it should go; a media block left out is "
-    "deleted (change one with edit_page). A new <iframe>, <video> or <audio> element alone on its own line "
-    "becomes a media block if its source is on the allowed list.\n"
-    "Markdown pages (editor markdown): content is the full new Markdown source, without read_page's line "
-    "numbers. The same checks as edit_page apply."))
+    "as base_revision. content is the full new page text, without read_page's line numbers: the enhanced "
+    "Markdown page text on block pages, the Markdown source on Markdown pages. Lines that stay the same are "
+    "kept exactly. On block pages a line <!-- kb:keep SRC --> (SRC from read_page's block list) stands for "
+    "that block as it is. Anything left out is removed, and the confirmation lists removed images, diagrams, "
+    "embeds and includes. The same checks as edit_page apply. The person must agree in their chat app before "
+    "anything is written."))
 async def replace_page(
     page_id: int,
     base_revision: int,
@@ -444,9 +451,10 @@ async def confirm_create(name: str, markdown: str, ctx: Context,
 
 
 @mcp.tool(description=(
-    "Create a new page in a book (book_id) or chapter (chapter_id) from Markdown. Search first so you do not "
-    "duplicate an existing page. A video or iframe goes in as an <iframe>, <video> or "
-    "<audio> element alone on its own line, with a source on the allowed list. The person must agree in their chat app before the page is created. "
+    "Create a new page in a book (book_id) or chapter (chapter_id) from enhanced Markdown (as read_page shows "
+    "block pages). Search first so you do not duplicate an existing page. A video or iframe goes in as an "
+    "<iframe>, <video> or <audio> element with a source on the allowed list. The person must agree in their "
+    "chat app before the page is created. "
     "New pages cannot be undone with undo_change; they are deleted in BookStack."))
 async def create_page(
     name: Annotated[str, Field(min_length=1, max_length=255)],

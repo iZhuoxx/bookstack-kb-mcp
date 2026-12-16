@@ -1,6 +1,6 @@
-"""Plan block-page edits from block operations (edit_page) and whole-page
-rewrites (replace_page). Markdown-editor pages are edited on their source
-instead; see mdsource.py.
+"""Plan block-page edits on the page text (edit_page) and whole-page rewrites
+(replace_page). Markdown-editor pages are edited on their source instead; see
+mdsource.py.
 
 Nothing here talks to BookStack: the server loads the page, calls a planner,
 shows `Plan.diff` to the person, and writes `Plan.html` or `Plan.markdown`
@@ -8,8 +8,9 @@ only after they agree. Planning is deterministic, so the plan written after
 the confirmation is the one that was shown, as long as the page revision is
 unchanged.
 
-Block ids (b1, b2 ...) are positions among the page's top-level elements, the
-same numbering read_page uses. All ops in one call refer to the page as read.
+An edit is mapped to the blocks it reaches (pagetext.py); only those are
+rebuilt, from enhanced Markdown or, for blocks shown as HTML, from HTML. Every
+other block is written back byte for byte.
 """
 from __future__ import annotations
 
@@ -25,25 +26,25 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup, NavigableString, Tag
 from markdown_it import MarkdownIt
 
-from .blocks import EMBED_TAGS, MEDIA_TAGS, Block, ImageResolver, clean_embed
+from mdit_py_plugins.attrs import attrs_plugin
+
+from . import pagetext
+from .blocks import EMBED_TAGS, INCLUDE_RE, MEDIA_TAGS, PLUGIN_TAGS, Block, ImageResolver, clean_embed
+from .pagetext import EditError
 
 DIFF_SIDE_LINES = 12
 DIFF_SIDE_CHARS = 1200
 DIFF_TOTAL_CHARS = 6000
 
-KEEP_RE = re.compile(r"^[ \t]*<!--\s*kb:keep\s+(b\d+)\s*-->[ \t]*$", re.M)
+KEEP_RE = re.compile(r"^[ \t]*<!--\s*kb:keep\s+(\S+?)\s*-->[ \t]*$", re.M)
 REF_RE = re.compile(r"kb://(img|ext|upload)/([A-Za-z0-9]+)")
+TOKEN_IMG_RE = re.compile(r"kb://(drawio|obj)/([A-Za-z0-9]+)")
+MD_TOKEN_RE = re.compile(r"!\[[^\]\n]*\]\(kb://(drawio|obj)/([A-Za-z0-9]+)\)")
 DROP_TAGS = {"script", "style", "iframe", "object", "embed", "form", "input", "button",
              "textarea", "select", "link", "meta", "base", "frame", "frameset", "svg", "math"}
 URL_ATTRS = {"href", "src", "action", "formaction", "xlink:href", "data", "poster", "srcset"}
 
-_md = MarkdownIt("commonmark", {"html": True}).enable("table").enable("strikethrough")
-
-
-class EditError(Exception):
-    def __init__(self, code: str, message: str):
-        super().__init__(f"{code}: {message}")
-        self.code = code
+_md = MarkdownIt("commonmark", {"html": True}).enable("table").enable("strikethrough").use(attrs_plugin)
 
 
 @dataclass
@@ -67,6 +68,7 @@ class Plan:
 
 
 ImageLookup = Callable[[int], Awaitable[dict | None]]
+PageVisible = Callable[[int], Awaitable[bool]]
 
 
 # ---- parsing ----------------------------------------------------------------
@@ -217,14 +219,10 @@ def _lone_embed(html: str) -> Tag | None:
     return None
 
 
-def embed(content: str, sources: list[str], own_origin: str) -> str:
-    """Check and clean the new HTML for a media block: exactly one iframe, video
-    or audio element whose every address is on the allowed list (or on BookStack
-    itself). Returns the cleaned element."""
-    el = _lone_embed(content)
-    if el is None:
-        raise EditError("format_mismatch", "an embed is exactly one <iframe>, <video> or <audio> element "
-                                           "with nothing else around it")
+def check_embed(el: Tag, sources: list[str], own_origin: str) -> str:
+    """Check and clean one new iframe, video or audio element: no event handlers,
+    and every address on the allowed list (or on BookStack itself). Returns the
+    cleaned element."""
     bad = unsafe_parts(soup_of(str(el)))
     if bad:
         raise EditError("unsafe_html", f"the new content adds {next(iter(bad))[0]}; event handlers cannot be "
@@ -242,17 +240,27 @@ def embed(content: str, sources: list[str], own_origin: str) -> str:
     return clean_embed(el)
 
 
-def _swap_embed(old_html: str, new_embed: str) -> str:
-    """Put the new embed where the old one was, keeping its wrapper (BookStack
-    stores an iframe inside a <p> that carries the block's anchor)."""
-    soup = BeautifulSoup(f"<body>{old_html}</body>", "lxml")
-    top = next(c for c in soup.body.children if isinstance(c, Tag))
-    old = top if top.name in MEDIA_TAGS else top.find(list(MEDIA_TAGS))
-    new = BeautifulSoup(f"<body>{new_embed}</body>", "lxml").body.find(list(EMBED_TAGS))
-    if old is top:
-        return str(new)
-    old.replace_with(new)
-    return str(top)
+def embed(content: str, sources: list[str], own_origin: str) -> str:
+    """Check and clean HTML that is exactly one iframe, video or audio element."""
+    el = _lone_embed(content)
+    if el is None:
+        raise EditError("format_mismatch", "an embed is exactly one <iframe>, <video> or <audio> element "
+                                           "with nothing else around it")
+    return check_embed(el, sources, own_origin)
+
+
+def _rewrap(original: str, new: str) -> str:
+    """A changed lone embed keeps the wrapper it was stored in (e.g. <p><iframe></p>)."""
+    soup = soup_of(original)
+    root = next((c for c in soup.body.children if isinstance(c, Tag)), None)
+    target = root if root is None or root.name in EMBED_TAGS else root.find(list(EMBED_TAGS))
+    el = _lone_embed(new)
+    if root is None or target is None or el is None:
+        return new
+    if target is root:
+        return new
+    target.replace_with(el)
+    return strip_ids(str(root))
 
 
 def _set_anchor(html: str, anchor: str) -> str:
@@ -271,8 +279,10 @@ class Images:
     image addresses) and embeds from the allowed sources."""
 
     def __init__(self, gallery: list[dict], resolver: ImageResolver, lookup: ImageLookup,
-                 uploads: set[str], page_html: str, embed_sources: list[str] = (), own_origin: str = ""):
+                 uploads: set[str], page_html: str, embed_sources: list[str] = (), own_origin: str = "",
+                 page_id: int = 0, page_visible: PageVisible | None = None):
         self.embed_sources, self.own_origin = list(embed_sources), own_origin
+        self.page_id, self.page_visible = page_id, page_visible
         self.by_id = {str(g["id"]): g for g in gallery}
         self.resolver, self.lookup, self.uploads = resolver, lookup, uploads
         self.page_srcs = set(re.findall(r'(?:src|href)="([^"]+)"', page_html or ""))
@@ -324,56 +334,97 @@ class Images:
 
 
 # ---- rendering ----------------------------------------------------------------
-EMBED_START_RE = re.compile(r"^\s*(?:<(?:p|div)\b[^>]*>\s*)?<(iframe|video|audio)\b", re.I)
-MEDIA_TAG_RE = re.compile(r"<\s*(?:" + "|".join(sorted(MEDIA_TAGS)) + r")\b", re.I)
-FENCE_RE = re.compile(r"^\s*(```|~~~)")
+BALANCE_TAGS = ("p", "div", "span", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "ul", "ol", "li",
+                "a", "strong", "em", "b", "i", "u", "s", "del", "mark", "sub", "sup", "code", "pre",
+                "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "iframe", "video", "audio", "figure",
+                "figcaption", "details", "summary")
+CODE_RE = re.compile(r"^ {0,3}(```|~~~)[\s\S]*?^ {0,3}\1[^\n]*$|`[^`\n]*`", re.M)
+BLOCK_ROOTS = {"p", "div", "figure"}
 
 
-def _md_embeds(md: str, images: Images) -> str:
-    """Check each embed in Markdown and put its cleaned HTML on lines of its own.
-    An embed starts a line with <iframe, <video or <audio (optionally inside a
-    <p>/<div>) and runs to its closing tag; media tags anywhere else are refused
-    rather than silently dropped."""
-    lines, out, i, fenced = md.split("\n"), [], 0, False
-    while i < len(lines):
-        line = lines[i]
-        if FENCE_RE.match(line):
-            fenced = not fenced
-        m = None if fenced else EMBED_START_RE.match(line)
-        if m:
-            close = re.compile(rf"</\s*{m.group(1)}\s*>", re.I)
-            j = i
-            while j < len(lines) and not close.search(lines[j]):
-                j += 1
-            if j == len(lines):
-                raise EditError("format_mismatch", f"<{m.group(1)}> has no closing tag")
-            block = "\n".join(lines[i:j + 1])
-            out += ["", embed(block, images.embed_sources, images.own_origin), ""]
-            i = j + 1
+def check_balanced(text: str) -> None:
+    """Refuse text whose HTML tags do not pair up (outside code), which would
+    otherwise be repaired in ways nobody saw."""
+    t = re.sub(r"""=\s*(?:"[^"]*"|'[^']*')""", '=""', CODE_RE.sub("", text))    # tags inside attribute values
+    for name in BALANCE_TAGS:
+        opens = len(re.findall(rf"<{name}(?=[\s>/])[^>]*(?<!/)>", t, re.I))
+        closes = len(re.findall(rf"</{name}\s*>", t, re.I))
+        if opens != closes:
+            raise EditError("unbalanced_html", f"the new text has {opens} <{name}> and {closes} </{name}>; "
+                                               "quote whole HTML elements, opening and closing tags together")
+
+
+def _original(images: "Images", kind: str, key: str) -> str:
+    r = images.resolver
+    if kind == "drawio":
+        if key in r.drawio:
+            return r.drawio[key]
+    elif key.isdigit() and 1 <= int(key) <= len(r.objects):
+        return r.objects[int(key) - 1]
+    raise EditError("unknown_token", f"kb://{kind}/{key} is not on this page; diagrams and embedded objects "
+                                     "can be moved or removed, not made up")
+
+
+def _swap_tokens(html: str, images: "Images") -> str:
+    """Put each draw.io diagram and embedded object back exactly as it was stored."""
+    soup = soup_of(html)
+    for im in soup.body.find_all("img"):
+        m = TOKEN_IMG_RE.fullmatch(im.get("src", ""))
+        if not m:
             continue
-        if not fenced and MEDIA_TAG_RE.search(re.sub(r"`[^`]*`", "", line)):
-            raise EditError("format_mismatch", "put each <iframe>, <video> or <audio> on its own line, "
-                                               "with nothing else around it")
-        out.append(line)
-        i += 1
-    return "\n".join(out)
+        orig = BeautifulSoup(_original(images, m.group(1), m.group(2)), "lxml").body
+        node = next(c for c in orig.children if isinstance(c, Tag))
+        p = im.parent
+        if (p is not None and p.name == "p" and p.parent is soup.body and node.name in BLOCK_ROOTS
+                and [c for c in p.children if isinstance(c, Tag) or str(c).strip()] == [im]):
+            p.replace_with(node)
+        else:
+            im.replace_with(node)
+    html = "".join(str(c) for c in soup.body.children)
+    # tokens inside raw HTML are plain text: swap those too
+    return MD_TOKEN_RE.sub(lambda m: _original(images, m.group(1), m.group(2)), html)
+
+
+def fix_embeds(els: list[str], images: "Images") -> list[str]:
+    """Existing embeds go back as stored (a lone one with its wrapper); new ones
+    are checked against the allowed sources and cleaned."""
+    r = images.resolver
+    out = []
+    for h in els:
+        lone_el = _lone_embed(h)
+        if lone_el is not None and clean_embed(lone_el) in r.lone_embeds:
+            out.append(r.lone_embeds[clean_embed(lone_el)])
+            continue
+        soup = soup_of(h)
+        found = soup.body.find_all(list(EMBED_TAGS))
+        if not found:
+            out.append(h)
+            continue
+        for el in found:
+            clean = clean_embed(el)
+            if clean in r.embeds:
+                rep = r.embeds[clean]
+            else:
+                rep = check_embed(el, images.embed_sources, images.own_origin)
+            el.replace_with(BeautifulSoup(rep, "lxml").find(el.name))
+        out.append("".join(str(c) for c in soup.body.children))
+    return out
+
+
+async def render(text: str, images: Images, as_html: bool = False) -> list[str]:
+    """Page text (enhanced Markdown, or HTML for blocks shown as HTML) -> the
+    top-level HTML elements to store."""
+    check_balanced(text)
+    html = text if as_html else _md.render(text)
+    html = _swap_tokens(html, images)
+    html = await images.check_html(strip_ids(html))
+    return fix_embeds(_elements(html), images)
 
 
 async def render_md(md: str, images: Images) -> tuple[list[str], str]:
-    """Markdown -> list of top-level HTML elements, plus the Markdown as it will
-    be stored (embeds cleaned)."""
-    md = _md_embeds(md, images)
-    out: list[str] = []
-    for h in _elements(_md.render(md)):
-        if _lone_embed(h) is not None:     # checked and cleaned by _md_embeds
-            out.append(embed(h, images.embed_sources, images.own_origin))
-        else:
-            out += _elements(await images.check_html(strip_ids(h)))
-    return out, md.strip("\n")
-
-
-def _looks_html(s: str) -> bool:
-    return s.lstrip().startswith("<")
+    """New Markdown (create_page) -> top-level HTML elements, and the Markdown."""
+    md = md.strip("\n")
+    return await render(md, images), md
 
 
 def _side(prefix: str, text: str) -> list[str]:
@@ -390,27 +441,22 @@ def _side(prefix: str, text: str) -> list[str]:
     return out
 
 
-def _block_diff(old: str, new: str) -> list[str]:
-    """Line diff inside one block: changed lines with - / +, one unchanged
-    line of context around them, longer unchanged runs shown as …"""
-    a, b = old.strip().splitlines(), new.strip().splitlines()
-    ops = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+def text_diff(old: str, new: str) -> str:
+    """Line diff: changed lines with - / +, one line of context, each hunk headed
+    by the line number it starts at in the text as read."""
+    a, b = pagetext.split_lines(old.rstrip("\n")), pagetext.split_lines(new.rstrip("\n"))
     out: list[str] = []
-    for k, (tag, i1, i2, j1, j2) in enumerate(ops):
-        if tag == "equal":
-            run = a[i1:i2]
-            head = run[:1] if k > 0 else []
-            tail = run[-1:] if k < len(ops) - 1 else []
-            if len(run) <= 2:
-                out += ["  " + x for x in run] if (head or tail) else []
-            else:
-                out += ["  " + x for x in head] + ["  …"] + ["  " + x for x in tail]
-            continue
-        out += _side("- ", "\n".join(a[i1:i2])) if i2 > i1 else []
-        out += _side("+ ", "\n".join(b[j1:j2])) if j2 > j1 else []
-    if len(out) > 2 * DIFF_SIDE_LINES:
-        out = out[:2 * DIFF_SIDE_LINES] + ["  … (more changes)"]
-    return out
+    for group in difflib.SequenceMatcher(None, a, b, autojunk=False).get_grouped_opcodes(1):
+        out.append(f"… line {group[0][1] + 1}")
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                out += ["  " + x for x in a[i1:i2]]
+                continue
+            out += ["- " + x for x in a[i1:i2]]
+            out += ["+ " + x for x in b[j1:j2]]
+    if not out and old != new:
+        out.append("(only line endings or the final newline change)")
+    return "\n".join(out) or "(no change to the content)"
 
 
 def _cap(text: str) -> str:
@@ -419,188 +465,244 @@ def _cap(text: str) -> str:
     return text[:DIFF_TOTAL_CHARS].rsplit("\n", 1)[0] + "\n… (change too long, showing the first part only)"
 
 
-def _finish(page: dict, blocks: list[Block], segs: list[Segment], diff: str, stats: dict, images: Images,
-            new_md: str) -> Plan:
-    """A block-page plan (Markdown-editor pages are planned by mdsource)."""
-    html = "".join(s.html for s in segs)
-    check_added(soup_of(page.get("raw_html") or page.get("html") or ""), soup_of(html), images,
-                "\n".join(b.content for b in blocks), new_md)
-    return Plan(page["id"], "wysiwyg", html, None, _cap(diff), stats, images.used_uploads)
+# ---- atomic content ----------------------------------------------------------------
+DRAWIO_ID_RE = re.compile(r"""drawio-diagram\s*=\s*["']?([^"'\s>]*)""", re.I)
+HTML_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.I)
 
 
-# ---- edit_page ------------------------------------------------------------------
+def _token_key(tok: str) -> tuple[str, str]:
+    m = MD_TOKEN_RE.fullmatch(tok)
+    if m:
+        return m.group(1), m.group(2)
+    if "drawio-diagram" in tok.lower():
+        m = DRAWIO_ID_RE.search(tok)
+        return "drawio", (m.group(1) if m else "") or "0"
+    m = INCLUDE_RE.fullmatch(tok)
+    if m:
+        return "include", f"{m.group(1)}{m.group(2) or ''}"
+    return "other", tok
+
+
+def _label(tok: str) -> str:
+    kind, key = _token_key(tok)
+    if kind == "drawio":
+        m = re.match(r"!\[draw\.io: ([^\]]*)\]", tok)
+        return f"draw.io diagram {m.group(1)!r}" if m else "a draw.io diagram"
+    if kind == "obj":
+        return f"embedded object kb://obj/{key}"
+    if kind == "include":
+        return f"page include {{{{@{key}}}}}"
+    t = " ".join(tok.split())
+    return t if len(t) <= 80 else t[:77] + "…"
+
+
+async def check_tokens(before: str, after: str, images: Images) -> list[str]:
+    """Atomic content may be moved or removed. Refuse new or copied draw.io
+    diagrams and embedded objects, tokens that were never on the page, and
+    includes of pages the caller cannot see. Returns what the change removes."""
+    def tokens(text):
+        return [m.group(0) for m in pagetext.TOKEN_RE.finditer(text)] + HTML_IMG_TAG_RE.findall(CODE_RE.sub("", text))
+    old = Counter(_token_key(t) for t in tokens(before))
+    new = Counter(_token_key(t) for t in tokens(after))
+    for (kind, key), n in (new - old).items():
+        if kind == "drawio":
+            if MD_TOKEN_RE.search(after) and key not in images.resolver.drawio and ("drawio", key) not in old:
+                raise EditError("unknown_token", f"kb://drawio/{key} is not on this page; diagrams can be moved "
+                                                 "or removed, not made up")
+            raise EditError("drawio_not_allowed", "a draw.io diagram can be moved or removed, not added or copied; "
+                                                  "draw new diagrams in BookStack")
+        if kind == "obj":
+            _original(images, "obj", key)
+            raise EditError("embed_not_allowed", "an embedded object can be moved or removed, not copied; <object> "
+                                                 "and <embed> cannot be added")
+        if kind == "include":
+            pid = int(re.match(r"\d+", key).group(0))
+            if pid == images.page_id:
+                raise EditError("include_not_visible", "a page cannot include itself")
+            if images.page_visible is not None and not await images.page_visible(pid):
+                raise EditError("include_not_visible", f"{{{{@{key}}}}}: page {pid} does not exist or you cannot "
+                                                       "see it, so it cannot be included")
+    removed: list[str] = []
+    gone = old - new
+    for t in tokens(before):
+        k = _token_key(t)
+        if gone[k] > 0:
+            gone[k] -= 1
+            removed.append(_label(t))
+    return removed
+
+
+def _finish(page: dict, before_html: str, after_html: str, diff: str, removed: list[str], stats: dict,
+            images: Images, editor: str = "wysiwyg", markdown: str | None = None,
+            old_src: str = "", new_src: str = "") -> Plan:
+    check_added(soup_of(before_html), soup_of(after_html), images, old_src, new_src)
+    if removed:
+        diff = "Removes: " + "; ".join(removed) + "\n\n" + diff
+    if editor == "markdown":
+        return Plan(page["id"], "markdown", None, markdown, _cap(diff), stats, images.used_uploads)
+    return Plan(page["id"], "wysiwyg", after_html, None, _cap(diff), stats, images.used_uploads)
+
+
+# ---- block pages: build the page from edited page text -------------------------------
 @dataclass
 class Op:
-    op: str                     # replace | insert | delete | str_replace
-    block: str | None           # block pages: the block id; None on Markdown pages
-    position: str = "after"     # insert: after | before the block
-    content: str | None = None
-    old: str | None = None
+    op: str                     # str_replace | insert
+    old: str | None = None      # str_replace: exact, unique text of the page as read
     new: str | None = None
-    line: int | None = None     # Markdown pages: insert after this source line
+    line: int | None = None     # insert: after this line of the page text (0 = top)
+    content: str | None = None  # insert: the new lines
+
+
+async def _build(page: dict, blocks: list[Block], units: list[pagetext.Unit], images: Images,
+                 diff: str) -> Plan:
+    before_text = pagetext.joined(pagetext.units_of(blocks))
+    after_text = pagetext.joined(units)
+    removed = await check_tokens(before_text, after_text, images)
+    segs = segments(page, blocks)
+    seg_of = {id(s.block): k for k, s in enumerate(segs) if s.block is not None}
+
+    rendered: dict[int, list[str]] = {}
+    for u in units:
+        if u.dirty and not u.gone:
+            as_html = bool(u.blocks) and all(b.is_html for b in u.blocks) and u.text.lstrip().startswith("<")
+            els = await render(u.text, images, as_html)
+            if len(u.blocks) == 1 and u.blocks[0].type == "media" and len(els) == 1 and _lone_embed(els[0]):
+                els = [_rewrap(segs[seg_of[id(u.blocks[0])]].html, els[0])]
+            if not els:
+                u.gone = True
+            else:
+                rendered[id(u)] = els
+
+    # anchors: rebuilt content keeps the anchor of the block it came from, so citations still land
+    pool = {}
+    for u in units:
+        if u.dirty:
+            for b in u.blocks:
+                if b.anchor:
+                    pool[b.anchor] = (strip_ids(segs[seg_of[id(b)]].html), b.text)
+    slots = [(u, j) for u in units for j in range(len(rendered.get(id(u), [])))]
+    given: dict[tuple[int, int], str] = {}
+    used: set[str] = set()
+
+    def give(test):
+        for u, j in slots:
+            if (id(u), j) in given:
+                continue
+            h = rendered[id(u)][j]
+            a = next((a for a, v in pool.items() if a not in used and test(u, j, h, v)), None)
+            if a:
+                given[(id(u), j)] = a
+                used.add(a)
+    give(lambda u, j, h, v: v[0] == h)
+    give(lambda u, j, h, v: bool(v[1]) and v[1] == text_of(h))
+    for u, j in slots:      # an edited block keeps its anchor: the most similar block of the run it came from
+        if (id(u), j) in given:
+            continue
+        t = text_of(rendered[id(u)][j])
+        scored = [(difflib.SequenceMatcher(None, b.text, t, autojunk=False).ratio(), b.anchor) for b in u.blocks
+                  if b.anchor in pool and b.anchor not in used and b.text]
+        best = max(scored, default=(0, ""))
+        if best[1] and (best[0] >= 0.5 or (len(u.blocks) == 1 and j == 0)):
+            given[(id(u), j)] = best[1]
+            used.add(best[1])
+    for (uid, j), a in given.items():
+        els = rendered[uid]
+        els[j] = _set_anchor(els[j], a)
+
+    # assemble: untouched nodes stay byte for byte; a rebuilt run takes the place of its blocks
+    owner: dict[int, pagetext.Unit] = {}
+    first_of: dict[int, int] = {}
+    for u in units:
+        if u.dirty and u.blocks:
+            ks = [seg_of[id(b)] for b in u.blocks]
+            for k in range(min(ks), max(ks) + 1):
+                owner[k] = u
+            first_of[id(u)] = min(ks)
+    after_seg: dict[int, list[pagetext.Unit]] = {}
+    last = -1
+    for u in units:
+        if u.blocks:
+            last = max(seg_of[id(b)] for b in u.blocks)
+        elif id(u) in rendered:
+            after_seg.setdefault(last, []).append(u)
+    out: list[str] = ["\n".join(rendered[id(u)]) + "\n" for u in after_seg.get(-1, [])]
+    for k, s in enumerate(segs):
+        u = owner.get(k)
+        if u is None:
+            out.append(s.html)
+        elif first_of[id(u)] == k and id(u) in rendered:
+            out.append("\n".join(rendered[id(u)]) + "\n")
+        out += ["\n".join(rendered[id(n)]) + "\n" for n in after_seg.get(k, [])]
+    html = "".join(out)
+
+    anchors = {b.anchor for b in blocks if b.anchor}
+    stats = {"blocks_before": len(blocks),
+             "blocks_rebuilt": sum(len(u.blocks) for u in units if u.dirty),
+             "blocks_added": sum(1 for u in units if u.dirty and not u.blocks and not u.gone),
+             "anchors_lost": len(anchors - set(re.findall(r'id="(bkmrk-[^"]+)"', html)))}
+    return _finish(page, page.get("raw_html") or page.get("html") or "", html, diff, removed, stats, images,
+                   old_src=before_text, new_src=after_text)
 
 
 async def plan_edit(page: dict, blocks: list[Block], ops: list[Op], images: Images) -> Plan:
     if not ops:
         raise EditError("no_ops", "pass at least one op")
-    segs = segments(page, blocks)
-    by_block = {f"b{s.pos}": s for s in segs if s.pos is not None}
-    replaced: dict[int, list[Segment]] = {}     # id(segment) -> what takes its place
-    before: dict[int, list[Segment]] = {}
-    after: dict[int, list[Segment]] = {}
-    touched: set[str] = set()
-    diff: list[str] = []
-    stats = {"changed": 0, "added": 0, "removed": 0}
-
+    units = pagetext.units_of(blocks)
+    before = pagetext.joined(units)
     for i, op in enumerate(ops, 1):
-        if not op.block or op.line is not None:
-            raise EditError("bad_op", f"op {i}: this page is edited by blocks; pass block (an id from read_page), "
-                                      "not line")
-        seg = by_block.get(op.block)
-        if seg is None or (seg.block is None and op.op != "insert"):
-            raise EditError("block_not_found", f"op {i}: no block {op.block} on this revision; read_page again")
-        b = seg.block
-        label = f"{op.block}" + (f" · {b.type}" if b else "")
-        if op.op == "insert":
+        if op.op == "str_replace":
+            if not op.old or op.new is None:
+                raise EditError("bad_op", f"op {i}: str_replace needs old (not empty) and new")
+            pagetext.apply_str_replace(units, op.old, op.new, i)
+        elif op.op == "insert":
+            if op.line is None:
+                raise EditError("bad_op", f"op {i}: insert needs line (insert after that line; 0 = top of the page)")
             if not op.content or not op.content.strip():
                 raise EditError("bad_op", f"op {i}: insert needs content")
-            els, md = await render_md(op.content, images)
-            new = [Segment(h, md=md if j == 0 else "", new=True) for j, h in enumerate(els)]
-            (after if op.position == "after" else before).setdefault(id(seg), []).extend(new)
-            where = "after" if op.position == "after" else "before"
-            diff += [f"[new, {where} {op.block}]", *_side("+ ", md), ""]
-            stats["added"] += len(els)
-            continue
-        if op.block in touched:
-            raise EditError("bad_op", f"op {i}: {op.block} is already changed by an earlier op; combine them")
-        touched.add(op.block)
-        if not b.editable:
-            raise EditError("readonly_block", f"op {i}: {op.block} is a {b.type} block and cannot be changed here; "
-                                              "edit it in BookStack")
-        if op.op == "delete":
-            replaced[id(seg)] = []
-            diff += [f"[delete {label}]", *_side("- ", b.content), ""]
-            stats["removed"] += 1
-            continue
-        if op.op == "str_replace":
-            if op.old is None or op.new is None or op.old == "":
-                raise EditError("bad_op", f"op {i}: str_replace needs old and new")
-            n = b.content.count(op.old)
-            if n == 0:
-                raise EditError("no_match", f"op {i}: the old text is not in {op.block}; copy it exactly from read_page")
-            if n > 1:
-                raise EditError("multiple_matches", f"op {i}: the old text appears {n} times in {op.block}; "
-                                                    "include more surrounding words")
-            content = b.content.replace(op.old, op.new)
-        elif op.op == "replace":
-            if op.content is None or not op.content.strip():
-                raise EditError("bad_op", f"op {i}: replace needs content (use delete to remove a block)")
-            content = op.content
+            pagetext.apply_insert(units, op.line, op.content, i)
         else:
-            raise EditError("bad_op", f"op {i}: unknown op {op.op}")
-        if b.type == "media":
-            new_embed = embed(content, images.embed_sources, images.own_origin)
-            els = [_swap_embed(seg.html, new_embed)]
-            content = new_embed
-            md_src = None
-        elif b.type == "html":
-            if not _looks_html(content):
-                raise EditError("format_mismatch", f"op {i}: {op.block} is an html block; send HTML, "
-                                                   "not Markdown, so its layout is kept")
-            html = await images.check_html(strip_ids(content))
-            els = _elements(html)
-            md_src = None
-        else:
-            els, content = await render_md(content, images)
-            md_src = content
-        if not els:
-            raise EditError("bad_op", f"op {i}: the new content is empty; use delete to remove a block")
-        els[0] = _set_anchor(els[0], b.anchor)
-        replaced[id(seg)] = [Segment(h, md=(md_src if j == 0 else "") if md_src is not None else None,
-                                     new=True) for j, h in enumerate(els)]
-        diff += [f"[change {label}]", *_block_diff(b.content, content), ""]
-        stats["changed"] += 1
-
-    out: list[Segment] = []
-    for s in segs:
-        out += before.get(id(s), [])
-        out += replaced.get(id(s), [s])
-        out += after.get(id(s), [])
-    new_md = "\n".join(x for o in ops for x in (o.content, o.new) if x)
-    return _finish(page, blocks, out, "\n".join(diff).strip(), stats, images, new_md)
+            raise EditError("bad_op", f"op {i}: unknown op {op.op}; use str_replace (new \"\" removes text) "
+                                      "or insert with line")
+    return await _build(page, blocks, units, images, text_diff(before, pagetext.joined(units)))
 
 
-# ---- replace_page ------------------------------------------------------------------
 async def plan_replace(page: dict, blocks: list[Block], content: str, images: Images) -> Plan:
-    segs = segments(page, blocks)
-    by_block = {f"b{s.pos}": s for s in segs if s.block is not None}
-    kept: list[str] = []
-    out: list[Segment] = []
-    shown_new: list[str] = []
-    last = 0
-    pieces: list[tuple[str, str]] = []
-    for m in KEEP_RE.finditer(content):
-        pieces.append(("md", content[last:m.start()]))
-        pieces.append(("keep", m.group(1)))
-        last = m.end()
-    pieces.append(("md", content[last:]))
-
-    unused = {b.anchor: b for b in blocks if b.anchor and b.editable}
-    for kind, val in pieces:
-        if kind == "keep":
-            seg = by_block.get(val)
-            if seg is None:
-                raise EditError("block_not_found", f"<!-- kb:keep {val} -->: no such block on this revision")
-            if val in kept:
-                raise EditError("bad_op", f"{val} is kept twice")
-            kept.append(val)
-            unused.pop(seg.block.anchor, None)
-            out.append(seg)
-            shown_new.append(seg.block.content)
-            continue
-        if not val.strip():
-            continue
-        els, val = await render_md(val, images)
-        # give rewritten blocks with unchanged text their old anchor, so citations still land
-        for j, h in enumerate(els):
-            t = text_of(h)
-            match = next((a for a, b in unused.items() if b.text == t), None)
-            if match:
-                els[j] = _set_anchor(h, match)
-                unused.pop(match)
-        out += [Segment(h, md=val if j == 0 else "", new=True) for j, h in enumerate(els)]
-        shown_new.append(val.strip())
-
-    missing = [b.id for b in blocks if not b.editable and b.id not in kept]
-    if missing:
-        raise EditError("readonly_block", "replace_page must keep the read-only blocks "
-                                          + ", ".join(missing) + " with lines like <!-- kb:keep "
-                                          + missing[0] + " -->")
-    if not out:
+    """The whole new page text. Lines like <!-- kb:keep p12#bkmrk-x --> stand for
+    that block as it is. The change is applied as the line diff between the old
+    and new text, so blocks whose lines are unchanged are written back as they are."""
+    if not content.strip():
         raise EditError("bad_op", "the new content is empty")
+    left = list(blocks)
 
-    old_lines = "\n\n".join(b.content for b in blocks).splitlines()
-    new_lines = "\n\n".join(shown_new).splitlines()
-    diff = []
-    for ln in difflib.unified_diff(old_lines, new_lines, lineterm="", n=1):
-        if ln.startswith(("---", "+++")):
-            continue
-        if ln.startswith("@@"):
-            diff.append("…")
-        elif ln.startswith("-"):
-            diff.append("- " + ln[1:])
-        elif ln.startswith("+"):
-            diff.append("+ " + ln[1:])
-        else:
-            diff.append("  " + ln[1:])
-    old_ids = {b.anchor for b in blocks if b.anchor}
-    new_html = "".join(s.html for s in out)
-    new_ids = set(re.findall(r'id="(bkmrk-[^"]+)"', new_html))
-    stats = {"kept": len(kept), "blocks_before": len(blocks),
-             "blocks_after": len([s for s in out if s.pos is not None or s.new]),
-             "anchors_lost": len(old_ids - new_ids)}
-    return _finish(page, blocks, out, "\n".join(diff).strip() or "(no change to the content)", stats, images,
-                   content)
+    def keep(m):
+        b = next((b for b in left if b.src == m.group(1)), None)
+        if b is None:
+            raise EditError("block_not_found", f"<!-- kb:keep {m.group(1)} -->: no such block on this revision, "
+                                               "or it is kept twice; use the src from read_page")
+        left.remove(b)
+        return b.content
+    new_text = KEEP_RE.sub(keep, content).strip("\n")
+
+    units = pagetext.units_of(blocks)
+    old_text = pagetext.joined(units)
+    a = (old_text + "\n").splitlines(keepends=True)
+    b = (new_text + "\n").splitlines(keepends=True)
+    starts = [0]
+    for ln in a:
+        starts.append(starts[-1] + len(ln))
+    ops = [o for o in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if o[0] != "equal"]
+    for _, i1, i2, j1, j2 in reversed(ops):     # last first, so earlier offsets stay valid
+        x, y = starts[i1], starts[i2]
+        rep = "".join(b[j1:j2])
+        if y > len(old_text):                   # the change reaches the end of the text
+            y = len(old_text)
+            rep = rep[:-1] if rep.endswith("\n") else rep
+            if x == y and x == len(old_text) and old_text:
+                rep = "\n" + rep
+        pagetext.splice(units, x, y, rep)
+    if not pagetext.joined(units).strip():
+        raise EditError("bad_op", "the new content is empty")
+    return await _build(page, blocks, units, images, text_diff(old_text, new_text))
 
 
 # ---- create_page --------------------------------------------------------------------

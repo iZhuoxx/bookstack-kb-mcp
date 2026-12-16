@@ -11,4 +11,5 @@ beautifulsoup4>=4.12
 lxml>=5
 markdownify>=0.13
 markdown-it-py>=3
+mdit-py-plugins>=0.4
 pillow>=10

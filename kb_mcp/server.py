@@ -28,7 +28,7 @@ from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import citations, mdsource
+from . import citations, mdsource, pagetext
 from .blocks import Block, page_blocks
 from .bookstack import BookStack, BookStackError
 from .config import BookStackCredential, Settings, bearer_from_headers
@@ -292,24 +292,27 @@ async def load_page(bs: BookStack, page_id: int, with_images: bool = True) -> tu
 
 
 @mcp.tool(description=(
-    "Read a page. Pass page_id or a BookStack page url. page.editor says how the page is stored and edited.\n"
-    "Block pages (editor wysiwyg): typed blocks. Each block has: id (b1, b2... valid for this revision only), "
-    "src (stable handle to cite), type (heading | md | html | image | drawio | include | media), editable, and "
-    "content. md and heading blocks are Markdown; html blocks are HTML that Markdown cannot express (callouts, "
-    "merged table cells). view_range=[first, last] is block numbers. In replace_page keep a block unchanged "
-    "with a line <!-- kb:keep bN -->.\n"
-    "Markdown pages (editor markdown): the page's own Markdown source, one numbered line each (the number and "
-    "tab are not part of the text). view_range=[first, last] is line numbers. sections lists the headings with "
-    "their line and src to cite. Edit with edit_page str_replace/insert-at-line or replace_page.\n"
-    "Images appear as kb://img/N (call view_image to look at one if you can see images) or kb://ext/N. Long "
-    "pages are cut; continue with next_view_range. To edit, pass page.revision as base_revision to "
-    "edit_page/replace_page."))
+    "Read a page. Pass page_id or a BookStack page url. The page comes as numbered lines of text (the number "
+    "and tab are not part of the text); edit it with edit_page (str_replace or insert-at-line) or "
+    "replace_page. page.editor says how the page is stored.\n"
+    "Block pages (editor wysiwyg): the text is enhanced Markdown: CommonMark with tables, ~~strike~~, links "
+    "with {target=\"_blank\" rel=\"...\"} and inline <u>, <mark>, <sub>, <sup> and <span style=\"color: "
+    "...\">. Blocks Markdown cannot express (callouts, merged table cells, aligned headings) are shown as HTML. "
+    "Blocks are separated by a blank line. blocks lists each block's lines, type and src (the stable handle to "
+    "cite). Atomic content is shown as tokens: images ![alt](kb://img/N) or kb://ext/N, draw.io diagrams "
+    "![draw.io: label](kb://drawio/N), embedded objects ![embedded object](kb://obj/N), page includes "
+    "{{@page#anchor}} and <iframe>/<video>/<audio> elements.\n"
+    "Markdown pages (editor markdown): the page's own Markdown source. sections lists the headings with their "
+    "line and src to cite.\n"
+    "view_range=[first, last] is line numbers. Call view_image to look at a kb://img/N image if you can see "
+    "images. Long pages are cut; continue with next_view_range. To edit, pass page.revision as base_revision "
+    "to edit_page/replace_page."))
 async def read_page(
     ctx: Context,
     page_id: int | None = None,
     url: str | None = None,
     view_range: Annotated[list[int] | None, Field(min_length=2, max_length=2,
-                                                  description="[first, last] block number, 1-based")] = None,
+                                                  description="[first, last] line number, 1-based")] = None,
 ) -> CallToolResult:
     bs = st().bs(caller(ctx))
     try:
@@ -324,48 +327,37 @@ async def read_page(
         raise ToolError(str(e))
     if meta["editor"] == "markdown":
         return _read_markdown(meta, blocks, view_range)
-    total = len(blocks)
-    if view_range:
-        lo, hi = view_range
-        sel = [b for b in blocks if lo <= int(b.id[1:]) <= hi]
-    else:
-        sel = blocks
-    truncated = False
-    kept, size = [], 0
-    for b in sel:
-        if kept and size + len(b.content) > PAGE_CHAR_LIMIT:
-            truncated = True
-            break
-        kept.append(b)
-        size += len(b.content)
+    units = pagetext.units_of(blocks)
+    lines = pagetext.split_lines(pagetext.joined(units))
+    lo, hi, kept, truncated = _window(lines, view_range)
+    last = lo + len(kept) - 1
+    index = [dict(lines=x["lines"], type=x["type"], src=x["src"]) for x in pagetext.line_index(units)
+             if x["lines"][1] >= lo and x["lines"][0] <= last]
     images = [{"ref": f"kb://img/{g['id']}", "name": g.get("name"), "type": g.get("type")}
               for g in meta["gallery"]]
     external = [{"ref": f"kb://ext/{i + 1}", "url": u} for i, u in enumerate(resolver.external)]
     page = {k: meta[k] for k in ("id", "name", "url", "link", "editor", "updated_at")}
     page.update(book=meta["book_name"], chapter=meta["chapter_name"] or None,
                 revision=meta["revision_count"])
-    data = {"page": page, "blocks": [b.public() for b in kept], "total_blocks": total,
-            "truncated": truncated, "images": images, "external_images": external}
+    data = {"page": page, "text": "\n".join(kept), "first_line": lo, "last_line": last,
+            "total_lines": len(lines), "truncated": truncated, "blocks": index, "total_blocks": len(blocks),
+            "images": images, "external_images": external}
     if truncated:
-        nxt = int(kept[-1].id[1:]) + 1
-        data["next_view_range"] = [nxt, nxt + 60]
-    lines = [f"# {page['name']}  (page {page['id']}, rev {page['revision']}, editor {page['editor']})",
-             f"Book: {page['book']}" + (f" > {page['chapter']}" if page["chapter"] else "") + f" | {page['url']}",
-             ""]
-    for b in kept:
-        ro = "" if b.editable else f" · read-only (keep: <!-- kb:keep {b.id} -->)"
-        lines.append(f"[{b.id} · {b.type}{ro} · {b.src}]")
-        lines.append(b.content)
-        lines.append("")
+        data["next_view_range"] = [last + 1, min(last + 2000, len(lines))]
+    head = [f"# {page['name']}  (page {page['id']}, rev {page['revision']}, editor {page['editor']})",
+            f"Book: {page['book']}" + (f" > {page['chapter']}" if page["chapter"] else "") + f" | {page['url']}",
+            f"Page text, lines {lo}-{last} of {len(lines)} (line number, tab, then the line):", ""]
+    text = "\n".join(head) + mdsource.numbered(kept, lo)
     if truncated:
-        lines.append(f"... truncated: {total} blocks in total, continue with view_range={data['next_view_range']}")
-    return result("\n".join(lines).strip(), data)
+        text += f"\n... truncated: {len(lines)} lines in total, continue with view_range={data['next_view_range']}"
+    if index:
+        text += "\n\nBlocks (lines · type · src to cite):\n" + "\n".join(
+            f"{x['lines'][0]}-{x['lines'][1]} · {x['type']} · {x['src']}" for x in index)
+    return result(text, data)
 
 
-def _read_markdown(meta: dict, blocks: list[Block], view_range: list[int] | None) -> CallToolResult:
-    """read_page for a Markdown-editor page: its source with line numbers."""
-    src = mdsource.view(meta["markdown"], meta["gallery"])
-    lines = src.lines()
+def _window(lines: list[str], view_range: list[int] | None) -> tuple[int, int, list[str], bool]:
+    """The lines to show: view_range, cut at PAGE_CHAR_LIMIT."""
     total = len(lines)
     lo, hi = (view_range if view_range else [1, total])
     lo, hi = max(lo, 1), min(hi, total)
@@ -375,8 +367,16 @@ def _read_markdown(meta: dict, blocks: list[Block], view_range: list[int] | None
             break
         kept.append(ln)
         size += len(ln) + 1
+    return lo, hi, kept, lo + len(kept) - 1 < hi
+
+
+def _read_markdown(meta: dict, blocks: list[Block], view_range: list[int] | None) -> CallToolResult:
+    """read_page for a Markdown-editor page: its source with line numbers."""
+    src = mdsource.view(meta["markdown"], meta["gallery"])
+    lines = src.lines()
+    total = len(lines)
+    lo, hi, kept, truncated = _window(lines, view_range)
     last = lo + len(kept) - 1
-    truncated = last < hi
     images, external = mdsource.images_on_page(src)
     page = {k: meta[k] for k in ("id", "name", "url", "link", "editor", "updated_at")}
     page.update(book=meta["book_name"], chapter=meta["chapter_name"] or None, revision=meta["revision_count"])
