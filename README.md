@@ -2,7 +2,7 @@
 
 An MCP server that turns a BookStack wiki into a knowledge base any AI agent can use:
 
-- **Read:** hybrid search, page reading, images, and a citation check for the answers agents write.
+- **Read:** hybrid search, page reading and images; agents cite each page by its BookStack url.
 - **Edit in conversation:** edit tools show the person a diff and ask for confirmation inside the same tool call; nothing is written unless they agree. Every change is logged and can be undone.
 
 ## What's inside
@@ -17,7 +17,6 @@ kb_mcp/
   embeddings.py   embeddings: any OpenAI-compatible API; "hash" is for offline tests only
   db.py           Postgres full-text search + pgvector, merged with RRF (k=60)
   sync.py         incremental sync from BookStack webhooks + periodic full reconcile
-  citations.py    the optional <cite src q> protocol for kb_cite: parsing and quote verification
   server.py       MCP server (Streamable HTTP at /mcp), /webhook, /healthz, read tools
   writes.py       edit planning for block pages: text edits / whole-page rewrite / new page, safety rules, the diff shown to people
   mdsource.py     Markdown-editor pages: the source with line numbers, text edits, the same safety rules, a line diff
@@ -25,7 +24,7 @@ kb_mcp/
 docker-compose.yml          production: kb-db + kb-mcp
 docker-compose.testbed.yml  local testing: BookStack + MariaDB
 testbed/seed.py             fills the test BookStack with sample content, accounts, a restricted book and a webhook
-tests/e2e_test.py           end-to-end tests of the read tools (40 checks with --webhook)
+tests/e2e_test.py           end-to-end tests of the read tools (34 checks with --webhook)
 tests/edit_test.py          end-to-end tests of the edit tools (51 checks; creates its own pages and removes them)
 tests/writes_test.py        offline tests of the edit planner (137 checks; no BookStack needed)
 tests/scenarios_test.py     use cases for every write tool (135 checks; creates its own pages and removes them)
@@ -35,13 +34,10 @@ tests/scenarios_test.py     use cases for every write tool (135 checks; creates 
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| kb_search | query, top_k=8, book_id?, mode=hybrid\|keyword\|native | matching passages, each with its page url to cite (and a `src` for kb_cite); as text, `<source src=…>` under each page's url |
+| kb_search | query, top_k=8, book_id?, mode=hybrid\|keyword\|native | matching passages, each with its page url to cite; as text, `<source type=…>` blocks under each page's url |
 | kb_browse | book_id? / chapter_id? | shelves, books, chapters and page tree |
 | read_page | page_id or url, view_range? (lines) | page metadata + images and the page as numbered lines: for block pages the page text in enhanced Markdown, for Markdown-editor pages the Markdown source. No block index: the agent cites the page by `page.url` |
 | view_image | image_ref (kb://img/N), max_size=1568 | the image (for multimodal models) |
-| kb_cite | answer (with `<cite>` tags) | optional, for clients that show numbered citations: the answer cites `<cite src="p12" q="exact quote">`; the quote is looked up on the page and the result has [n] markers, citations (page link#paragraph anchor, revision, quote) and rejected quotes |
-
-The prompt `citation_protocol` gives any model the citation rules.
 
 Edit tools:
 
@@ -80,7 +76,7 @@ Markdown-editor pages: BookStack stores these as Markdown source, so they are re
 
 Embeds (video and iframe): read_page shows each `<iframe>`, `<video>` or `<audio>` as its cleaned HTML, also in the middle of a paragraph, and an edit can change, move or remove it. To add one, write the element in an edit_page insert, in replace_page content or in create_page Markdown. The new element's `src` (and any `<source>` or `poster` address) must be on `ALLOWED_IFRAME_SOURCES` or on BookStack itself; the default is BookStack's own default (`https://*.draw.io https://*.youtube.com https://*.youtube-nocookie.com https://*.vimeo.com`), and `*.example.com` covers subdomains only, as in BookStack. Anything else returns embed_not_allowed before the person is asked. An event handler, `srcdoc` or `javascript:` address on the element is refused (unsafe_html); other attributes the player doesn't need, such as styles, are left out, and the confirmation shows the element as it will be saved. An embed that is only moved goes back exactly as stored.
 
-Permissions: every MCP key is bound to one BookStack account's API token. Search is filtered to the pages that account can see (listed with its own token and cached for 60 seconds); reading pages, viewing images and verifying citations all call BookStack with its token.
+Permissions: every MCP key is bound to one BookStack account's API token. Search is filtered to the pages that account can see (listed with its own token and cached for 60 seconds); reading pages and viewing images call BookStack with its token.
 
 ## Run it locally (test environment)
 
@@ -129,7 +125,7 @@ Other clients (Cursor, the OpenAI Agents SDK, LangChain's MCP adapters, your own
 ## Test results (2026-12-16, full local Docker Compose stack)
 
 ```bash
-python tests/e2e_test.py --webhook                 # 40 passed
+python tests/e2e_test.py --webhook                 # 34 passed
 python tests/edit_test.py                          # 51 passed
 python tests/writes_test.py                        # 137 passed
 python tests/scenarios_test.py                     # 135 passed
@@ -149,13 +145,12 @@ Use cases (scenarios_test.py, 135 checks), tool by tool:
 
 Edit tools (edit_test.py): save after accepting (the confirmation is the page title plus the diff; revision +1, anchors unchanged, new content searchable at once); decline (page unchanged); stale revision, text not found, text found more than once, outside image, an insert past the end, an include of a missing page and HTML cut in half are all refused before asking; a rewrite that drops an include lists it in the confirmation; whole-page rewrite keeps blocks and anchors; undo, undo twice, undo conflict after a later edit, nobody can undo someone else's change, created pages can't be undone; clients without confirmation support are refused and client_approval keys write directly; an account without edit permission gets not_permitted and the change is logged as failed; confirm and decline on the 2026-07-28 protocol; Markdown pages are read as source, a str_replace changes only that text, and undo restores the exact original; the BookStack revision summary reads `[AI] edit · employee`; every write logs one JSON line. The timeout was also tested separately: with KB_CONFIRM_MINUTES at 0.05, declined (timeout) came back after 3 seconds and the page was unchanged.
 
-Read tools (e2e_test.py, 40 checks with --webhook):
-- No key or a wrong key returns 401; the tool and prompt lists are correct.
+Read tools (e2e_test.py, 34 checks with --webhook):
+- No key or a wrong key returns 401; the tool list is correct and there is no citation prompt.
 - Hybrid search: a backup question ranks the backup page first, with both keyword and vector hits, and every hit carries its page url; filtering by book; BookStack's native tag search.
-- Permissions: a Contractor account can't search, read or cite pages in a restricted book; an admin can.
+- Permissions: a Contractor account can't search or read pages in a restricted book; an admin can.
 - read_page: headings, Markdown, callouts (html blocks), Markdown tables, merged-cell tables (html blocks), code blocks, images `kb://img/1`, draw.io (as a `kb://drawio/` token), page includes `{{@…}}` (not expanded), Markdown-editor pages (read as their source), reading by URL, view_range by line; no block index, the page url to cite.
 - view_image returns a downscaled PNG; an unknown image returns unknown_image.
-- kb_cite: real quotes, cited by page alone (`p6`), pass and link to the paragraph anchor; made-up quotes are rejected; when an anchor no longer exists the quote is located again.
 - Webhook: an edit in BookStack reaches the index within 0.5 seconds.
 
 ## Known limitations

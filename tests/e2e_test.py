@@ -70,19 +70,20 @@ async def main(mcp_url: str, with_webhook: bool):
 
     async with Agent(mcp_url, KEYS["agent-admin"]) as admin, Agent(mcp_url, KEYS["agent-contractor"]) as contractor:
         tools = {t.name for t in (await admin._sess.list_tools()).tools}
-        check("5 read tools + 6 edit tools listed",
-              tools == {"kb_search", "kb_browse", "read_page", "view_image", "kb_cite",
+        check("4 read tools + 6 edit tools listed",
+              tools == {"kb_search", "kb_browse", "read_page", "view_image",
                         "edit_page", "replace_page", "create_page", "upload_image", "undo_change",
                         "kb_page_history"}, str(tools))
         prompts = {p.name for p in (await admin._sess.list_prompts()).prompts}
-        check("citation_protocol prompt listed", "citation_protocol" in prompts, str(prompts))
+        check("no citation prompt: pages are cited by url", "citation_protocol" not in prompts, str(prompts))
 
         # --- search
         _, d, text = await admin.call("kb_search", query="How often are PLC programs backed up?")
         top = d["results"][0]
         check("hybrid search: backup page ranks first", top["page_id"] == 6, json.dumps(top)[:300])
-        check("search hits carry src handles", all(b["src"].startswith("p") for r in d["results"] for b in r["blocks"]))
-        check("search text uses <source src> blocks", '<source src="p6#bkmrk-' in text)
+        check("search passages carry type and content, no src handle",
+              all(set(b) == {"type", "content"} for r in d["results"] for b in r["blocks"]), json.dumps(top["blocks"])[:300])
+        check("search text uses <source type> blocks", '<source type="' in text and "src=" not in text)
         check("every search hit carries its page url to cite, also in the text",
               all("/books/" in r["url"] and "/page/" in r["url"] for r in d["results"]) and top["url"] in text,
               json.dumps([r["url"] for r in d["results"]]))
@@ -158,28 +159,6 @@ async def main(mcp_url: str, with_webhook: bool):
         check("view_image returns an image (downscaled)", bool(imgs) and imgs[0].mime_type == "image/png")
         r, _, text = await admin.call("view_image", image_ref="kb://img/999")
         check("view_image unknown id -> unknown_image", r.is_error and "unknown_image" in text, text)
-
-        # --- citations with the caller's own model (kb_cite)
-        _, page6, _ = await admin.call("read_page", page_id=6)
-        sched = block(page6, "All PLC programs")
-        answer = ('PLC programs are backed up weekly <cite src="p6" q="backed up every Friday before 17:00">'
-                  'on Fridays before 5 pm</cite>. They are kept forever '
-                  '<cite src="p6" q="kept forever on tape">on tape</cite>. '
-                  'Falcon access needs a badge <cite src="p12#bkmrk-site-access-for-proj" q="client badge">from the gatehouse</cite>.')
-        _, d, text = await admin.call("kb_cite", answer=answer)
-        check("kb_cite: true quote accepted", len(d["citations"]) == 2 and d["citations"][0]["quote"].startswith("backed up"), json.dumps(d)[:400])
-        check("kb_cite: invented quote rejected", any(x["reason"] == "quote_not_found" for x in d["rejected"]), json.dumps(d["rejected"]))
-        c0 = d["citations"][0]
-        check("a page-level cite (p6 + quote) links to the exact paragraph", c0["url"].endswith("#" + sched["src"].split("#")[1]) and c0["link"].startswith(f"{BOOKSTACK}/link/6#"), json.dumps(c0))
-        check("text gets [n] markers", "[1]" in d["text"] and "<cite" not in d["text"], d["text"])
-        _, d, _ = await contractor.call("kb_cite", answer=answer)
-        check("kb_cite: contractor cannot cite a page they cannot see",
-              any(x["reason"] == "page_not_visible" for x in d["rejected"]) and all(c["page_id"] != 12 for c in d["citations"]),
-              json.dumps(d)[:400])
-
-        # anchor drift: cite with a wrong anchor but a real quote -> relocated
-        _, d, _ = await admin.call("kb_cite", answer='<cite src="p6#bkmrk-does-not-exist" q="Compare the uploaded program with the last backup">x</cite>')
-        check("kb_cite: stale anchor relocated by quote", d["citations"] and d["citations"][0]["anchor_moved"], json.dumps(d)[:300])
 
         # --- webhook sync: edit a page in BookStack, the index follows
         if with_webhook:

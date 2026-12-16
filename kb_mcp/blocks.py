@@ -58,11 +58,11 @@ _md = MarkdownIt("commonmark", {"html": True}).enable("table").enable("strikethr
 @dataclass
 class Block:
     id: str            # b1, b2 ... position among top-level elements (internal; not shown to the model)
-    src: str           # stable citation handle p{page}#{anchor}
+    src: str           # stable handle p{page}#{anchor}
     anchor: str
     type: str
     content: str       # what the model reads in the page text (Markdown, or HTML for html blocks)
-    text: str          # plain text, for search and citation checks
+    text: str          # plain text, for search
 
     @property
     def is_html(self) -> bool:

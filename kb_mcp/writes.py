@@ -584,7 +584,7 @@ async def _build(page: dict, blocks: list[Block], units: list[pagetext.Unit], im
             else:
                 rendered[id(u)] = els
 
-    # anchors: rebuilt content keeps the anchor of the block it came from, so citations still land
+    # anchors: rebuilt content keeps the anchor of the block it came from, so links to it still land
     pool = {}
     for u in units:
         if u.dirty:

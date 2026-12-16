@@ -1,6 +1,6 @@
 """BookStack knowledge MCP server (Streamable HTTP).
 
-Read tools: kb_search, kb_browse, read_page, view_image, kb_cite, plus the prompt `citation_protocol`. Edit tools live in
+Read tools: kb_search, kb_browse, read_page, view_image. Edit tools live in
 edits.py: edit_page, replace_page, create_page, upload_image, undo_change,
 kb_page_history.
 
@@ -28,7 +28,7 @@ from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import citations, mdsource, pagetext
+from . import mdsource, pagetext
 from .blocks import Block, page_blocks
 from .bookstack import BookStack, BookStackError
 from .config import BookStackCredential, Settings, bearer_from_headers
@@ -110,17 +110,10 @@ mcp = MCPServer(
         "Search and read the company BookStack knowledge base. Start with kb_search, "
         "open pages with read_page, and cite each page you used by its url (every search result and "
         "read_page carry the page's BookStack url), for example as a Markdown link. "
-        "Optionally, kb_cite checks quotes against the pages: write <cite src=\"p12\" q=\"exact quote\">claim</cite> "
-        "tags (prompt: citation_protocol) and it numbers them and links each to the paragraph it found. "
         "To change a page, read it, then call edit_page (str_replace or insert-at-line on the page text) or replace_page with the "
         "revision you read; the person confirms the change in their chat app before it is saved. "
         "undo_change reverts one of your saved changes."),
 )
-
-
-@mcp.prompt(name="citation_protocol", description="How to cite knowledge base sources (works with any model).")
-def citation_protocol() -> str:
-    return citations.PROTOCOL
 
 
 # ---- search --------------------------------------------------------------
@@ -155,7 +148,7 @@ async def _search(cred: BookStackCredential, query: str, top_k: int, book_id: in
             "url": r["url"], "revision": r["revision"],
             "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
             "score": round(h.score, 5), "matched_by": h.matched_by,
-            "blocks": [{"src": b["src"], "type": b["type"], "content": b["content"]} for b in r["blocks"]],
+            "blocks": [{"type": b["type"], "content": b["content"]} for b in r["blocks"]],
         })
     return out
 
@@ -166,14 +159,14 @@ def _sources_text(results: list[dict]) -> str:
         path = " > ".join(x for x in [r["book"], r["chapter"], r["page_name"], *r["heading_path"]] if x)
         parts.append(f"[{r['rank']}] {path}  (page {r['page_id']}, rev {r['revision']}, {r['url']})")
         for b in r["blocks"]:
-            parts.append(f'<source src="{b["src"]}" type="{b["type"]}">\n{b["content"]}\n</source>')
+            parts.append(f'<source type="{b["type"]}">\n{b["content"]}\n</source>')
         parts.append("")
     return "\n".join(parts).strip()
 
 
 @mcp.tool(description=(
     "Search the knowledge base. mode=hybrid (default) combines keyword and semantic search "
-    "and returns passages as blocks, each with a `src` handle to cite. mode=keyword uses only "
+    "and returns passages as blocks under each page's url, which is what you cite. mode=keyword uses only "
     "full-text search. mode=native uses BookStack's own search (good for exact titles, "
     "tags like [system=SCADA], or {type:page}); it returns pages, not passages."))
 async def kb_search(
@@ -427,30 +420,6 @@ async def view_image(
     return CallToolResult(content=[
         TextContent(type="text", text=caption),
         ImageContent(type="image", data=base64.b64encode(data).decode(), mime_type=mime)])
-
-
-# ---- citations ---------------------------------------------------------------
-async def _cite(bs: BookStack, answer: str) -> citations.Resolved:
-    async def loader(pid: int):
-        meta, blocks, _ = await load_page(bs, pid, with_images=False)
-        return meta, blocks
-    return await citations.resolve(answer, loader)
-
-
-@mcp.tool(description=(
-    "Check and number the citations in an answer you wrote yourself. Write the answer with "
-    '<cite src="SRC" q="EXACT QUOTE">claim</cite> tags (see prompt citation_protocol). '
-    "Returns the text with [n] markers, a citations list with page links to the exact "
-    "paragraph, and rejected entries whose quote was not found in the cited source."))
-async def kb_cite(answer: str, ctx: Context) -> CallToolResult:
-    bs = st().bs(caller(ctx))
-    res = await _cite(bs, answer)
-    d = res.as_dict()
-    text = d["text"] + ("\n\nReferences:\n" + d["references_markdown"] if res.citations else "")
-    if res.rejected:
-        text += "\n\nRejected citations:\n" + "\n".join(
-            f"- {r['src']} \"{r['q']}\": {r['reason']}" for r in res.rejected)
-    return result(text, d)
 
 
 # ---- HTTP routes ---------------------------------------------------------------

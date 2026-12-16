@@ -207,7 +207,7 @@ async def run(mcp_url: str, created: list[int]):
         edit1 = d.get("change_id")
         _, page2, _ = await admin.call("read_page", page_id=pid)
         steps2 = block(page2, "1. Empty")
-        check("edit keeps the block's anchor (citations still land)", steps2["src"] == steps["src"],
+        check("edit keeps the block's anchor (links to it still land)", steps2["src"] == steps["src"],
               f"{steps['src']} -> {steps2['src']}")
         check("edited text is in the page", "three times" in page2["text"])
         _, s, _ = await admin.call("kb_search", query="cleaning cycle three times coffee", top_k=3)
