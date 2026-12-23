@@ -218,12 +218,11 @@ call("PUT", f"/content-permissions/book/{cli['id']}", json={"role_permissions": 
 tokens = {"indexer": make_token(indexer["id"], "kb-indexer"),
           "agent-admin": make_token(1, "kb-agent-admin"),
           "agent-contractor": make_token(contractor["id"], "kb-agent-contractor"),
-          # a client without confirmation boxes that asks before every tool call (LibreChat toolApproval)
-          "agent-approval": make_token(1, "kb-agent-approval")}
-mcp_keys = {name: "kb_" + secrets.token_urlsafe(24) for name in ("agent-admin", "agent-contractor", "agent-approval")}
+          # the key the MCP gateway uses to reach kb-mcp
+          "gateway": make_token(1, "kb-gateway")}
+mcp_keys = {name: "kb_" + secrets.token_urlsafe(24) for name in ("agent-admin", "agent-contractor", "gateway")}
 keys = {"indexer": tokens["indexer"],
-        "clients": [{"name": n, "key_sha256": hashlib.sha256(k.encode()).hexdigest(), **tokens[n],
-                     **({"client_approval": True} if n == "agent-approval" else {})}
+        "clients": [{"name": n, "key_sha256": hashlib.sha256(k.encode()).hexdigest(), **tokens[n]}
                     for n, k in mcp_keys.items()]}
 (ROOT / "config/keys.json").write_text(json.dumps(keys, indent=2))
 (ROOT / "config/dev-mcp-keys.json").write_text(json.dumps(mcp_keys, indent=2))

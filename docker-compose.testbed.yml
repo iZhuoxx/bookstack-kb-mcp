@@ -41,6 +41,9 @@ services:
   kb-mcp:
     environment:
       BOOKSTACK_URL: http://bookstack
+    # the tests call kb-mcp directly; on this machine only
+    ports:
+      - "127.0.0.1:8080:8080"
 
 volumes:
   bookstack-db-data:

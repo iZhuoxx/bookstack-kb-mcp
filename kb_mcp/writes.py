@@ -3,10 +3,8 @@
 mdsource.py.
 
 Nothing here talks to BookStack: the server loads the page, calls a planner,
-shows `Plan.diff` to the person, and writes `Plan.html` or `Plan.markdown`
-only after they agree. Planning is deterministic, so the plan written after
-the confirmation is the one that was shown, as long as the page revision is
-unchanged.
+writes `Plan.html` or `Plan.markdown`, and returns `Plan.diff` with the result
+and in the change log.
 
 An edit is mapped to the blocks it reaches (pagetext.py); only those are
 rebuilt, from enhanced Markdown or, for blocks shown as HTML, from HTML. Every
@@ -152,7 +150,7 @@ def check_added(before: BeautifulSoup, after: BeautifulSoup, images: "Images",
                 old_md: str = "", new_md: str = "") -> None:
     """Refuse a change that adds anything unsafe, an embed from a source off the
     allowed list, or an <object>/<embed>. What the page already has is left alone.
-    Nothing is silently removed, so the confirmation shows what will be saved."""
+    Nothing is silently removed, so the diff shows what was saved."""
     added = unsafe_parts(after, new_md) - unsafe_parts(before, old_md)
     if added:
         what = next(iter(added))[0]

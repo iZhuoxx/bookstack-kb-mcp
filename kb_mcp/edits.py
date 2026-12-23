@@ -1,11 +1,11 @@
 """Edit tools: edit_page, replace_page, create_page,
 upload_image, undo_change, kb_page_history.
 
-An edit tool checks the change, shows the person a diff and waits for their
-answer inside the same call (MCP elicitation), then re-checks the revision and
-writes. Declined, closed or timed out: nothing is written. Clients that cannot
-show a confirmation box get confirmation_unavailable, unless their key is
-marked client_approval (the client asks before every tool call itself).
+The agent app asks the person before it calls a write tool; the tools carry
+annotations (readOnlyHint false, destructiveHint on replace_page and
+undo_change) so apps that read them ask by default. A write tool checks the
+change, re-checks the revision, writes, logs the change with its diff and
+returns the diff with a change_id for undo_change.
 
 Imported at the end of server.py, which owns the MCPServer instance."""
 from __future__ import annotations
@@ -21,20 +21,16 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-import anyio
-from mcp.server.elicitation import AcceptedElicitation, ElicitationResult
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.mcpserver.resolve import Elicit, Resolve
 from mcp_types import CallToolResult
-from mcp_types.version import is_version_at_least
 from pydantic import BaseModel, Field
 
 from . import mdsource, writes
 from .blocks import page_blocks
 from .bookstack import BookStack, BookStackError
 from .config import BookStackCredential
-from .server import _entity, caller, load_page, mcp, result, st
+from .server import DESTRUCTIVE, READ, WRITE, _entity, caller, load_page, mcp, result, st
 
 log = logging.getLogger("kb.write")
 
@@ -73,60 +69,6 @@ def write_log(event: dict) -> None:
 
 def changelog(text: str) -> str:
     return text if len(text) <= 180 else text[:179] + "…"
-
-
-# ---- confirmation ----------------------------------------------------------------
-class Confirm(BaseModel):
-    """Empty form: the person only accepts or declines."""
-
-
-@dataclass
-class Answer:
-    action: str        # accept | decline | cancel | timeout
-    via: str           # elicitation | client_approval
-
-
-def _form_elicitation(ctx: Context) -> bool:
-    caps = ctx.client_capabilities
-    el = caps.elicitation if caps is not None else None
-    return el is not None and (el.form is not None or el.url is None)
-
-
-async def ask(ctx: Context, cred: BookStackCredential, message: str):
-    """Resolver body shared by the edit tools. Returns Elicit (new protocol:
-    the framework asks and resumes) or an Answer (old protocol, asked here so a
-    timeout can apply; or the client's own approval)."""
-    if not _form_elicitation(ctx):
-        if cred.client_approval:
-            return Answer("accept", "client_approval")
-        raise ToolError("confirmation_unavailable: this client cannot show a confirmation box, so the "
-                        "change was not made. Use a client that supports MCP elicitation (e.g. Claude Code), "
-                        "or ask an admin to mark this key client_approval if the client asks before every tool call.")
-    version = ctx.protocol_version
-    if version is not None and is_version_at_least(version, "2026-07-28"):
-        return Elicit(message, Confirm)
-    try:
-        with anyio.fail_after(st().s.confirm_minutes * 60):
-            r = await ctx.elicit(message, Confirm)
-    except TimeoutError:
-        return Answer("timeout", "elicitation")
-    return Answer(r.action, "elicitation")
-
-
-def answer_of(outcome) -> Answer:
-    if isinstance(outcome, AcceptedElicitation):
-        if isinstance(outcome.data, Answer):
-            return outcome.data
-        return Answer("accept", "elicitation")
-    return Answer(getattr(outcome, "action", "decline"), "elicitation")
-
-
-def declined(tool: str, w: Who, page_id: int | None, a: Answer) -> CallToolResult:
-    write_log({"tool": tool, "status": "declined", "answer": a.action, "employee": w.employee,
-               "key": w.cred.name, "client": w.client, "page_id": page_id})
-    why = {"timeout": "no answer in time", "cancel": "the confirmation was closed"}.get(a.action, "not accepted")
-    return result(f"Nothing written: {why}. The page is unchanged.", {"status": "declined", "answer": a.action,
-                                                 "page_id": page_id})
 
 
 # ---- shared helpers -----------------------------------------------------------------
@@ -222,16 +164,16 @@ def _version_check(page: dict, base_revision: int) -> None:
                         "after you read it. Call read_page again and redo the edit on the new text.")
 
 
-async def _save(tool: str, w: Who, bs: BookStack, page: dict, meta: dict, plan: writes.Plan,
-                a: Answer) -> CallToolResult:
-    """Write a confirmed plan, log it and re-index the page."""
+async def _save(tool: str, w: Who, bs: BookStack, page: dict, meta: dict, plan: writes.Plan) -> CallToolResult:
+    """Write a checked plan, log it and re-index the page."""
     pid = page["id"]
     before = page.get("markdown") if plan.editor == "markdown" else page.get("raw_html")
     row = {"employee": w.employee, "key_name": w.cred.name, "client": w.client, "tool": tool,
-           "page_id": pid, "page_name": page["name"], "confirmed_by": a.via,
+           "page_id": pid, "page_name": page["name"], "diff": plan.diff,
            "editor": plan.editor, "before_content": before, "before_revision": page.get("revision_count"),
            "stats": plan.stats}
     try:
+        _version_check(await bs.page(pid), page.get("revision_count"))   # again, right before the write
         urls = await _push_uploads(bs, pid, plan.uploads, w)
         body = {"changelog": changelog(f"[AI] edit · {w.employee}"), "tags": _merged_tags(page)}
         if plan.editor == "markdown":
@@ -254,9 +196,9 @@ async def _save(tool: str, w: Who, bs: BookStack, page: dict, meta: dict, plan: 
     write_log({**_log_fields(row), "change_id": cid})
     indexed = await _reindex(pid)
     data = {"status": "saved", "change_id": cid, "page_id": pid, "revision": row["after_revision"],
-            "url": meta["url"], "link": meta["link"], "stats": plan.stats, "indexed": indexed}
+            "url": meta["url"], "link": meta["link"], "stats": plan.stats, "indexed": indexed, "diff": plan.diff}
     text = (f"Saved \"{page['name']}\", now revision {row['after_revision']}. Change #{cid}; "
-            f"to undo it, call undo_change(change_id={cid}).\n{meta['url']}")
+            f"to undo it, call undo_change(change_id={cid}).\n{meta['url']}\n\n{plan.diff}")
     return result(text, data)
 
 
@@ -269,7 +211,7 @@ async def revisions_url(bs: BookStack, page: dict) -> str:
 
 def _log_fields(row: dict) -> dict:
     return {k: row.get(k) for k in ("tool", "status", "employee", "key_name", "client", "page_id",
-                                    "confirmed_by", "before_revision", "after_revision", "stats", "error")}
+                                    "before_revision", "after_revision", "stats", "error")}
 
 
 # ---- edit_page ---------------------------------------------------------------------
@@ -306,16 +248,7 @@ async def _plan_edit(w: Who, page_id: int, base_revision: int, ops: list[EditOp]
     return bs, page, meta, plan
 
 
-async def confirm_edit(page_id: int, base_revision: int, ops: list[EditOp], ctx: Context):
-    w = who(ctx)
-    try:
-        bs, page, meta, plan = await _plan_edit(w, page_id, base_revision, ops)
-    except (writes.EditError, BookStackError) as e:
-        raise edit_error(e)
-    return await ask(ctx, w.cred, f"Change \"{page['name']}\"?\n\n{plan.diff}")
-
-
-@mcp.tool(description=(
+@mcp.tool(annotations=WRITE, description=(
     "Change a knowledge base page. Read the page with read_page first and pass its revision as base_revision. "
     "read_page shows the page as numbered lines of text, and ops edit that text like a text editor: "
     "str_replace (old: exact text, unique on the page, which may span blocks; new \"\" removes it) or insert "
@@ -330,25 +263,20 @@ async def confirm_edit(page_id: int, base_revision: int, ops: list[EditOp], ctx:
     "(ALLOWED_IFRAME_SOURCES, as in BookStack).\n"
     "Markdown pages (editor markdown): the text is the page's own Markdown source. The same rules apply.\n"
     "New scripts, styles, forms, event handlers and javascript: links are refused, never silently removed. "
-    "The person is shown the change (including anything it removes) and must agree in their chat app before "
-    "anything is written; if they decline, status is declined and nothing changed. Returns change_id for "
-    "undo_change."))
+    "This tool writes: tell the person in plain words what you will change and call it only after they agree. "
+    "Returns the diff that was saved and a change_id for undo_change."))
 async def edit_page(
     page_id: int,
     base_revision: Annotated[int, Field(description="The page revision you read (read_page page.revision).")],
     ops: Annotated[list[EditOp], Field(min_length=1, max_length=20)],
     ctx: Context,
-    confirm: Annotated[ElicitationResult[Confirm], Resolve(confirm_edit)],
 ) -> CallToolResult:
     w = who(ctx)
-    a = answer_of(confirm)
-    if a.action != "accept":
-        return declined("edit_page", w, page_id, a)
     try:
         bs, page, meta, plan = await _plan_edit(w, page_id, base_revision, ops)
     except (writes.EditError, BookStackError) as e:
         raise edit_error(e)
-    return await _save("edit_page", w, bs, page, meta, plan, a)
+    return await _save("edit_page", w, bs, page, meta, plan)
 
 
 # ---- replace_page ---------------------------------------------------------------------
@@ -365,38 +293,25 @@ async def _plan_replace(w: Who, page_id: int, base_revision: int, content: str):
     return bs, page, meta, plan
 
 
-async def confirm_replace(page_id: int, base_revision: int, content: str, ctx: Context):
-    w = who(ctx)
-    try:
-        bs, page, meta, plan = await _plan_replace(w, page_id, base_revision, content)
-    except (writes.EditError, BookStackError) as e:
-        raise edit_error(e)
-    return await ask(ctx, w.cred, f"Rewrite \"{page['name']}\"?\n\n{plan.diff}")
-
-
-@mcp.tool(description=(
+@mcp.tool(annotations=DESTRUCTIVE, description=(
     "Rewrite a whole page (for restructuring; prefer edit_page for local changes). Pass the revision you read "
     "as base_revision. content is the full new page text, without read_page's line numbers: the enhanced "
     "Markdown page text on block pages, the Markdown source on Markdown pages. Lines that stay the same are "
-    "kept exactly. Anything left out is removed, and the confirmation lists removed images, diagrams, "
-    "embeds and includes. The same checks as edit_page apply. The person must agree in their chat app before "
-    "anything is written."))
+    "kept exactly. Anything left out is removed, and the returned diff lists removed images, diagrams, "
+    "embeds and includes. The same checks as edit_page apply. This tool writes: tell the person what will "
+    "change, including anything removed, and call it only after they agree."))
 async def replace_page(
     page_id: int,
     base_revision: int,
     content: Annotated[str, Field(min_length=1)],
     ctx: Context,
-    confirm: Annotated[ElicitationResult[Confirm], Resolve(confirm_replace)],
 ) -> CallToolResult:
     w = who(ctx)
-    a = answer_of(confirm)
-    if a.action != "accept":
-        return declined("replace_page", w, page_id, a)
     try:
         bs, page, meta, plan = await _plan_replace(w, page_id, base_revision, content)
     except (writes.EditError, BookStackError) as e:
         raise edit_error(e)
-    return await _save("replace_page", w, bs, page, meta, plan, a)
+    return await _save("replace_page", w, bs, page, meta, plan)
 
 
 # ---- create_page -----------------------------------------------------------------------
@@ -438,42 +353,31 @@ def _no_lookup(bs: BookStack):
     return lookup
 
 
-async def confirm_create(name: str, markdown: str, ctx: Context,
-                         book_id: int | None = None, chapter_id: int | None = None,
-                         tags: list[Tag] | None = None):
-    w = who(ctx)
-    _, where, _, preview, _ = await _plan_create(w, book_id, chapter_id, markdown)
-    lines = [f"Create \"{name}\" in {where}?"]
-    if tags:
-        lines.append("Tags: " + ", ".join(f"{t.name}={t.value}" if t.value else t.name for t in tags))
-    return await ask(ctx, w.cred, "\n".join(lines) + "\n\n" + writes._cap(preview))
-
-
-@mcp.tool(description=(
+@mcp.tool(annotations=WRITE, description=(
     "Create a new page in a book (book_id) or chapter (chapter_id) from enhanced Markdown (as read_page shows "
     "block pages). Search first so you do not duplicate an existing page. A video or iframe goes in as an "
-    "<iframe>, <video> or <audio> element with a source on the allowed list. The person must agree in their "
-    "chat app before the page is created. "
+    "<iframe>, <video> or <audio> element with a source on the allowed list. This tool writes: call it only "
+    "after the person agrees. "
     "New pages cannot be undone with undo_change; they are deleted in BookStack."))
 async def create_page(
     name: Annotated[str, Field(min_length=1, max_length=255)],
     markdown: Annotated[str, Field(min_length=1)],
     ctx: Context,
-    confirm: Annotated[ElicitationResult[Confirm], Resolve(confirm_create)],
     book_id: int | None = None,
     chapter_id: int | None = None,
     tags: list[Tag] | None = None,
 ) -> CallToolResult:
     w = who(ctx)
-    a = answer_of(confirm)
-    if a.action != "accept":
-        return declined("create_page", w, None, a)
-    bs, where, html, _, uploads = await _plan_create(w, book_id, chapter_id, markdown)
+    bs, where, html, preview, uploads = await _plan_create(w, book_id, chapter_id, markdown)
+    lines = [f"Created \"{name}\" in {where}"]
+    if tags:
+        lines.append("Tags: " + ", ".join(f"{t.name}={t.value}" if t.value else t.name for t in tags))
+    diff = "\n".join(lines) + "\n\n" + writes._cap(preview)
     body = {"name": name, "html": html, "changelog": changelog(f"[AI] create · {w.employee}"),
             "tags": _merged_tags({}, [t.model_dump() for t in tags or []])}
     body["chapter_id" if chapter_id else "book_id"] = chapter_id or book_id
     row = {"employee": w.employee, "key_name": w.cred.name, "client": w.client, "tool": "create_page",
-           "page_name": name, "confirmed_by": a.via, "editor": "wysiwyg",
+           "page_name": name, "diff": diff, "editor": "wysiwyg",
            "stats": {"blocks": html.count("</")}}
     try:
         page = await bs.post("pages", body)
@@ -498,16 +402,16 @@ async def create_page(
     indexed = await _reindex(page["id"])
     book = await _entity(bs, "book", page["book_id"])
     url = bs.page_url(dict(page, book_slug=book["slug"])) if book.get("slug") else bs.page_link(page["id"])
-    return result(f"Created \"{name}\" (page {page['id']}) in {where}.\n{url}",
+    return result(f"Created \"{name}\" (page {page['id']}) in {where}.\n{url}\n\n{diff}",
                   {"status": "saved", "change_id": cid, "page_id": page["id"], "revision": row["after_revision"],
-                   "url": url, "link": bs.page_link(page["id"]), "indexed": indexed})
+                   "url": url, "link": bs.page_link(page["id"]), "indexed": indexed, "diff": diff})
 
 
 # ---- upload_image ------------------------------------------------------------------------
-@mcp.tool(description=(
+@mcp.tool(annotations=WRITE, description=(
     "Stage an image for an edit. Pass the image as base64 (PNG, JPEG, GIF or WebP, up to 5 MB). Returns a "
     "kb://upload/... ref to use in edit_page, replace_page or create_page content as ![alt](ref). Nothing is "
-    "stored in BookStack until the person agrees to that edit. Staged images expire after an hour."))
+    "stored in BookStack until an edit that uses it is saved. Staged images expire after an hour."))
 async def upload_image(
     image: Annotated[str, Field(description="Base64 image data (no data: prefix needed).")],
     mime_type: Literal["image/png", "image/jpeg", "image/gif", "image/webp"],
@@ -542,7 +446,7 @@ async def upload_image(
 
 
 # ---- undo_change ---------------------------------------------------------------------------
-@mcp.tool(description=(
+@mcp.tool(annotations=DESTRUCTIVE, description=(
     "Undo one of your own saved changes (change_id from edit_page or replace_page). Works only while the page "
     "is unchanged since that save; otherwise returns undo_conflict and a link to the page's revision history "
     "in BookStack. New pages cannot be undone here."))
@@ -585,7 +489,7 @@ async def undo_change(change_id: int, ctx: Context) -> CallToolResult:
 
 
 # ---- kb_page_history ------------------------------------------------------------------------
-@mcp.tool(description=(
+@mcp.tool(annotations=READ, description=(
     "Recent AI changes to a page (who asked, saved/undone/failed) plus its current revision and a link "
     "to the full revision history in BookStack."))
 async def kb_page_history(page_id: int, ctx: Context,
@@ -600,7 +504,7 @@ async def kb_page_history(page_id: int, ctx: Context,
     history = await revisions_url(bs, page)
     changes = [{"change_id": r["change_id"], "at": r["created_at"].isoformat(timespec="seconds"),
                 "employee": r["employee"], "client": r["client"], "tool": r["tool"],
-                "status": r["status"], "confirmed_by": r["confirmed_by"],
+                "status": r["status"],
                 "revision": r["after_revision"], "undo_revision": r["undo_revision"]} for r in rows]
     lines = [f"\"{page['name']}\" is at revision {page.get('revision_count')}. Full revision history: {history}"]
     lines += [f"#{c['change_id']} {c['at']} {c['employee']} {c['tool']} {c['status']}"

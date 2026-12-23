@@ -2,9 +2,10 @@
 
     python tests/edit_test.py [--mcp http://localhost:8080/mcp]
 
-Acts as MCP clients that answer the confirmation box (elicitation) with
-accept / decline, a client without confirmation boxes, a client_approval key,
-and a client on the 2026-07-28 protocol. Creates its own test pages and moves
+Acts as MCP clients (the agent app has already asked the person, so every
+write goes straight through), including a client on the 2026-07-28 protocol.
+Checks the tool annotations, the diff each write returns, the checks that
+refuse a write, undo and the change log. Creates its own test pages and moves
 them to the BookStack recycle bin at the end."""
 from __future__ import annotations
 
@@ -46,17 +47,16 @@ def check(name: str, cond: bool, detail: str = ""):
 
 
 class Asker:
-    """Plays the person in front of the confirmation box."""
+    """Collects the diff each saved write returns, newest last, and any
+    confirmation the server tries to ask for (it never should)."""
 
     def __init__(self):
-        self.answer = "accept"
-        self.messages: list[str] = []
+        self.messages: list[str] = []     # diffs of saved writes
+        self.asked: list[str] = []        # server-side confirmation requests
 
     async def __call__(self, context, params):
-        self.messages.append(params.message)
-        if self.answer == "accept":
-            return types.ElicitResult(action="accept", content={})
-        return types.ElicitResult(action=self.answer)
+        self.asked.append(params.message)
+        return types.ElicitResult(action="decline")
 
 
 class Agent:
@@ -83,7 +83,10 @@ class Agent:
     async def call(self, tool: str, **args):
         r = await self._sess.call_tool(tool, args)
         text = "\n".join(c.text for c in r.content if getattr(c, "type", "") == "text")
-        return r, (r.structured_content or {}), text
+        d = r.structured_content or {}
+        if self.asker is not None and not r.is_error and d.get("diff"):
+            self.asker.messages.append(d["diff"])
+        return r, d, text
 
 
 def png_b64(label: str) -> str:
@@ -156,6 +159,18 @@ async def run(mcp_url: str, created: list[int]):
     stamp = time.strftime("%H%M%S")
     asker = Asker()
     async with Agent(mcp_url, KEYS["agent-admin"], asker, EMPLOYEE) as admin:
+        # ---- annotations: apps ask the person before any tool that is not read-only
+        ann = {t.name: t.annotations for t in (await admin._sess.list_tools()).tools}
+        reads = {"kb_search", "kb_browse", "read_page", "view_image", "kb_page_history"}
+        check("read tools are marked readOnlyHint true",
+              all(ann[n] and ann[n].read_only_hint is True for n in reads), str({n: ann.get(n) for n in reads}))
+        check("edit_page, create_page and upload_image are writes, not destructive",
+              all(ann[n] and ann[n].read_only_hint is False and ann[n].destructive_hint is False
+                  for n in ("edit_page", "create_page", "upload_image")))
+        check("replace_page and undo_change are marked destructive",
+              all(ann[n] and ann[n].read_only_hint is False and ann[n].destructive_hint is True
+                  for n in ("replace_page", "undo_change")))
+
         # ---- upload + create
         _, d, _ = await admin.call("upload_image", image=png_b64("coffee"), mime_type="image/png",
                                    name="coffee-machine", alt="Coffee machine")
@@ -172,11 +187,11 @@ async def run(mcp_url: str, created: list[int]):
         n0 = len(asker.messages)
         _, d, text = await admin.call("create_page", book_id=1, name=f"AI edit test {stamp}", markdown=md,
                                       tags=[{"name": "topic", "value": "test"}])
-        check("create_page: person is asked once, then the page is created",
+        check("create_page: the page is created and the result carries its diff",
               d.get("status") == "saved" and len(asker.messages) == n0 + 1, json.dumps(d)[:300])
         pid = d.get("page_id")
         created.append(pid)
-        check("create_page: confirmation shows name, place and content",
+        check("create_page: the diff shows name, place and content",
               f"AI edit test {stamp}" in asker.messages[-1] and "Operations Manual" in asker.messages[-1]
               and "+ 2. Run the cleaning cycle twice." in asker.messages[-1], asker.messages[-1][:400])
         raw = bs_page(pid)
@@ -191,19 +206,17 @@ async def run(mcp_url: str, created: list[int]):
         steps = block(page, "1. Empty")
         notes = block(page, "Descale")
 
-        # ---- edit_page accepted
+        # ---- edit_page
         n0 = len(asker.messages)
         _, d, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
                                       ops=[{"op": "str_replace", "old": "twice", "new": "three times"}])
-        check("edit_page accepted: saved with a new revision and change_id",
+        check("edit_page: saved at once with a new revision and change_id",
               d.get("status") == "saved" and d.get("revision", 0) > rev and d.get("change_id"), json.dumps(d))
         msg = asker.messages[-1] if len(asker.messages) > n0 else ""
-        check("confirmation box shows the block diff",
+        check("the result carries the block diff, also in its text",
               "- 2. Run the cleaning cycle twice." in msg and "+ 2. Run the cleaning cycle three times." in msg
-              and "  1. Empty the drip tray." in msg, msg[:500])
-        check("confirmation box is the page title plus the diff only",
-              msg.startswith(f'Change "{page["page"]["name"]}"?\n\n') and "Reason" not in msg
-              and "Requested by" not in msg and "If you accept" not in msg, msg[:300])
+              and "  1. Empty the drip tray." in msg and msg in text, msg[:500])
+        check("the server never asks for a confirmation itself", not asker.asked, str(asker.asked)[:200])
         edit1 = d.get("change_id")
         _, page2, _ = await admin.call("read_page", page_id=pid)
         steps2 = block(page2, "1. Empty")
@@ -218,15 +231,7 @@ async def run(mcp_url: str, created: list[int]):
         notes_text = line_text(page2, "Descale")
         delete_notes = [{"op": "str_replace", "old": notes_text, "new": ""}]
 
-        # ---- declined
-        asker.answer = "decline"
-        _, d, text = await admin.call("edit_page", page_id=pid, base_revision=rev,
-                                      ops=delete_notes)
-        asker.answer = "accept"
-        check("declined: status declined, not an error", d.get("status") == "declined", json.dumps(d))
-        check("declined: page unchanged", bs_page(pid)["revision_count"] == rev)
-
-        # ---- checks that stop before asking
+        # ---- checks that refuse the write
         n0 = len(asker.messages)
         r, _, text = await admin.call("edit_page", page_id=pid, base_revision=rev - 1,
                                       ops=delete_notes)
@@ -257,19 +262,21 @@ async def run(mcp_url: str, created: list[int]):
         r, _, text = await admin.call("edit_page", page_id=6, base_revision=p6["page"]["revision"],
                                       ops=[{"op": "str_replace", "old": callout, "new": callout[:-4]}])
         check("HTML cut in half -> unbalanced_html", r.is_error and "unbalanced_html" in text, text)
-        check("none of these asked the person", len(asker.messages) == n0, str(len(asker.messages) - n0))
-        asker.answer = "decline"
-        r, d, text = await admin.call("replace_page", page_id=7, base_revision=p7["page"]["revision"],
-                                      content="# Only this\n\nNew text.")
-        asker.answer = "accept"
-        check("replace_page that drops an include: the confirmation lists it (declined here)",
-              d.get("status") == "declined" and asker.messages[-1].split("\n\n")[1].startswith("Removes: ")
-              and "page include {{@" in asker.messages[-1], asker.messages[-1][:400])
-        asker.answer = "decline"
-        r, d, text = await admin.call("replace_page", page_id=pid, base_revision=rev, content="Short.")
-        asker.answer = "accept"
-        check("replace_page that removes most text -> asked, not refused (declined here)",
-              not r.is_error and d.get("status") == "declined" and "+ Short." in asker.messages[-1], text)
+        check("none of these wrote anything", len(asker.messages) == n0 and bs_page(pid)["revision_count"] == rev
+              and bs_page(6)["revision_count"] == p6["page"]["revision"], str(len(asker.messages) - n0))
+
+        # a page with an include, rewritten to almost nothing: saved, and the diff names what went
+        inc_page = httpx.post(f"{API}/pages", headers=BS_AUTH, json={
+            "book_id": 1, "name": f"AI edit test include {stamp}",
+            "html": "<p>Intro paragraph that the rewrite drops.</p><p>{{@6}}</p>"}).json()
+        created.append(inc_page["id"])
+        _, ip, _ = await admin.call("read_page", page_id=inc_page["id"])
+        r, d, text = await admin.call("replace_page", page_id=inc_page["id"], base_revision=ip["page"]["revision"],
+                                      content="# Only this\n\nShort.")
+        check("replace_page that drops an include: saved, and the diff opens with 'Removes: page include'",
+              d.get("status") == "saved" and asker.messages[-1].startswith("Removes: ")
+              and "page include {{@6}}" in asker.messages[-1].split("\n\n")[0], asker.messages[-1][:400])
+        check("replace_page that removes most text is not refused", not r.is_error and "+ Short." in asker.messages[-1], text)
 
         # ---- replace_page that sends the first blocks back as read
         _, page, _ = await admin.call("read_page", page_id=pid)
@@ -281,7 +288,7 @@ async def run(mcp_url: str, created: list[int]):
         _, d, text = await admin.call("replace_page", page_id=pid, base_revision=rev, content=new_content)
         check("replace_page with the first blocks as read: saved", d.get("status") == "saved", text)
         replace_id = d.get("change_id")
-        check("replace_page confirmation shows a line diff",
+        check("replace_page returns a line diff",
               "- Descale the machine every month." in asker.messages[-1]
               and "+ Descale the machine every two weeks." in asker.messages[-1], asker.messages[-1][-500:])
         _, after, _ = await admin.call("read_page", page_id=pid)
@@ -324,8 +331,8 @@ async def run(mcp_url: str, created: list[int]):
         statuses = [c["status"] for c in h.get("changes", [])]
         check("kb_page_history lists AI changes newest first",
               statuses[:3] == ["saved", "undone", "saved"] and h["changes"][-1]["tool"] == "create_page", str(statuses))
-        check("history records the person and how they confirmed",
-              all(c["employee"] == EMPLOYEE and c["confirmed_by"] == "elicitation" for c in h["changes"]),
+        check("history records the person (X-KB-User) on every change",
+              all(c["employee"] == EMPLOYEE and "confirmed_by" not in c for c in h["changes"]),
               json.dumps(h["changes"])[:300])
 
     # ---- same key, different person: cannot undo someone else's change
@@ -335,18 +342,11 @@ async def run(mcp_url: str, created: list[int]):
         _, page, _ = await other.call("read_page", page_id=pid)
         rev = page["page"]["revision"]
 
-    # ---- client without confirmation boxes
-    async with Agent(mcp_url, KEYS["agent-admin"], None, EMPLOYEE) as plain:
-        r, _, text = await plain.call("edit_page", page_id=pid, base_revision=rev,
-                                      ops=[{"op": "insert", "line": 1, "content": "\nShould not be saved."}])
-        check("client without elicitation -> confirmation_unavailable", r.is_error and "confirmation_unavailable" in text, text)
-        check("... and nothing written", bs_page(pid)["revision_count"] == rev)
-
-    # ---- client_approval key (client asks before every call itself)
-    async with Agent(mcp_url, KEYS["agent-approval"], None, EMPLOYEE) as lc:
-        _, d, text = await lc.call("edit_page", page_id=pid, base_revision=rev,
-                                   ops=[{"op": "insert", "line": 1, "content": "\nAdded through a client_approval key."}])
-        check("client_approval key: saved without a server-side box", d.get("status") == "saved", text)
+    # ---- a client with no elicitation support writes the same way (the app asked first)
+    async with Agent(mcp_url, KEYS["gateway"], None, EMPLOYEE) as plain:
+        _, d, text = await plain.call("edit_page", page_id=pid, base_revision=rev,
+                                      ops=[{"op": "insert", "line": 1, "content": "\nAdded by a client without elicitation."}])
+        check("client without elicitation support: saved", d.get("status") == "saved", text)
         approval_change = d.get("change_id")
         rev = d.get("revision", rev)
 
@@ -354,11 +354,11 @@ async def run(mcp_url: str, created: list[int]):
     async with Agent(mcp_url, KEYS["agent-contractor"], Asker(), "casey@example.com") as contractor:
         r, _, text = await contractor.call("edit_page", page_id=pid, base_revision=rev,
                                            ops=[{"op": "insert", "line": 1, "content": "\nContractor text."}])
-        check("account without edit rights -> not_permitted after the answer", r.is_error and "not_permitted" in text, text)
+        check("account without edit rights -> not_permitted", r.is_error and "not_permitted" in text, text)
         r, _, text = await contractor.call("undo_change", change_id=approval_change)
         check("other key cannot undo -> change_not_found", r.is_error and "change_not_found" in text, text)
 
-    # ---- 2026-07-28 protocol: the confirmation rides InputRequiredResult rounds
+    # ---- 2026-07-28 protocol: a write is one call, with no confirmation round
     modern_asker = Asker()
     http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {KEYS['agent-admin']}", "X-KB-User": EMPLOYEE},
                               timeout=60)
@@ -369,14 +369,9 @@ async def run(mcp_url: str, created: list[int]):
             r = await client.call_tool("edit_page", {"page_id": pid, "base_revision": rev,
                                                      "ops": [{"op": "insert", "line": 1, "content": "\nAdded over the new protocol."}]})
             d = r.structured_content or {}
-            check("modern protocol: asked once, then saved", d.get("status") == "saved" and len(modern_asker.messages) == 1,
-                  json.dumps(d)[:300] + f" asked={len(modern_asker.messages)}")
-            rev = d.get("revision", rev)
-            modern_asker.answer = "decline"
-            r = await client.call_tool("edit_page", {"page_id": pid, "base_revision": rev,
-                                                     "ops": [{"op": "insert", "line": 1, "content": "\nNope."}]})
-            check("modern protocol: decline -> declined", (r.structured_content or {}).get("status") == "declined",
-                  str(r.structured_content))
+            check("modern protocol: saved without any confirmation round",
+                  d.get("status") == "saved" and not modern_asker.asked,
+                  json.dumps(d)[:300] + f" asked={len(modern_asker.asked)}")
     except Exception as e:
         check("modern protocol client works", False, repr(e))
     finally:
@@ -417,7 +412,7 @@ async def run(mcp_url: str, created: list[int]):
         lines = [json.loads(x) for x in (logs.stdout + logs.stderr).splitlines() if x.startswith('{"ts"')]
         kinds = {(x["tool"], x["status"]) for x in lines if x.get("kind") == "kb_write"}
         check("one JSON log line per write attempt",
-              {("edit_page", "saved"), ("edit_page", "declined"), ("undo_change", "undone"),
+              {("edit_page", "saved"), ("replace_page", "saved"), ("undo_change", "undone"),
                ("edit_page", "failed"), ("create_page", "saved")} <= kinds, str(sorted(kinds)))
     except FileNotFoundError:
         print("     (docker not available: skipped revision summary and log checks)")

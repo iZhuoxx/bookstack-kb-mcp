@@ -17,7 +17,6 @@ class BookStackCredential:
     name: str
     token_id: str
     token_secret: str
-    client_approval: bool = False   # the client asks the person before every tool call
 
     @property
     def auth_header(self) -> str:
@@ -38,7 +37,6 @@ class Settings:
     embedding_model: str = ""
     embedding_dim: int = 384
     reconcile_seconds: int = 300
-    confirm_minutes: float = 30              # how long an edit waits for the person's answer
     visible_cache_seconds: int = 60
     # where embedded video/iframe blocks may point; same format and default as BookStack's own setting
     embed_sources: list[str] = field(default_factory=lambda: DEFAULT_EMBED_SOURCES.split())
@@ -63,7 +61,6 @@ class Settings:
             embedding_model=e("EMBEDDING_MODEL", ""),
             embedding_dim=int(e("EMBEDDING_DIM", "384") or 384),
             reconcile_seconds=int(e("RECONCILE_SECONDS", "300") or 300),
-            confirm_minutes=float(e("KB_CONFIRM_MINUTES", "30") or 30),
             embed_sources=(e("ALLOWED_IFRAME_SOURCES") or DEFAULT_EMBED_SOURCES).split(),
             host=e("KB_HOST", "0.0.0.0"),
             port=int(e("KB_PORT", "8080") or 8080),
@@ -77,20 +74,15 @@ class Settings:
         """keys.json:
         {"indexer": {"token_id": "...", "token_secret": "..."},
          "clients": [{"name": "agent-a", "key_sha256": "<sha256 of the MCP key>",
-                      "token_id": "...", "token_secret": "...",
-                      "client_approval": false}]}
+                      "token_id": "...", "token_secret": "..."}]}
         Each MCP key maps to one BookStack API token, so every agent sees
-        exactly what that BookStack account may see. client_approval=true marks
-        a client that cannot show a confirmation box but asks the person before
-        every tool call itself (LibreChat toolApproval); edits from it are
-        saved without the server's own confirmation."""
+        exactly what that BookStack account may see."""
         with open(self.keys_file, encoding="utf-8") as f:
             data = json.load(f)
         ix = data["indexer"]
         self.indexer = BookStackCredential("indexer", ix["token_id"], ix["token_secret"])
         self.clients = {
-            c["key_sha256"].lower(): BookStackCredential(c["name"], c["token_id"], c["token_secret"],
-                                                     bool(c.get("client_approval", False)))
+            c["key_sha256"].lower(): BookStackCredential(c["name"], c["token_id"], c["token_secret"])
             for c in data.get("clients", [])
         }
 

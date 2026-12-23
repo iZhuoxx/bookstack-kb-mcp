@@ -6,10 +6,9 @@
      "key_sha256": "<sha256 of the MCP key, from: python -m kb_mcp new-key>",
      "token_id": "<BookStack API token id of the account this agent acts as>",
      "token_secret": "<its secret>"},
-    {"name": "librechat",
-     "key_sha256": "<sha256 of the MCP key>",
+    {"name": "gateway",
+     "key_sha256": "<sha256 of the key the gateway uses for kb-mcp>",
      "token_id": "<token id of the ai-editor account>",
-     "token_secret": "<its secret>",
-     "client_approval": true}
+     "token_secret": "<its secret>"}
   ]
 }

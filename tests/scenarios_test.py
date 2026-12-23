@@ -8,21 +8,23 @@ This file walks each tool through the cases a person would actually hit:
   edit_page      insert at a line, str_replace over paragraphs, headings,
                  lists, callouts and tables, deletes, several ops in one call,
                  images (staged, gallery, page's own external), videos, HTML
-                 clean-up, tags kept, page changed while the box is open,
-                 closing the box, limits and bad input
-  replace_page   restructure with keep lines, new image, html block kept,
-                 decline, bad keep lines, Markdown page, long change shortened
-                 in the box
+                 clean-up, tags kept, page changed after it was read,
+                 limits and bad input
+  replace_page   restructure, new image, html block kept, Markdown page,
+                 long diff shortened
   Markdown pages source shown with line numbers, str_replace and insert at a
                  line, untouched lines byte for byte (callouts, <details>,
                  draw.io, includes, * and 1) lists, hard wraps), images,
                  safety checks, replace, undo
-  create_page    in a chapter, with an existing gallery image, decline,
+  create_page    in a chapter, with an existing gallery image,
                  book/chapter mistakes, empty content, found by search at once
   upload_image   formats, wrong type, too big, other person's staged image,
-                 staged image never stored when the edit is declined
-  undo_change    edit and replace with images, client_approval key, history,
+                 staged image never stored when the edit is refused
+  undo_change    edit and replace with images, a second key, history,
                  deleted page
+
+Every saved write returns its diff; the tests read it where they used to read
+a confirmation box (the agent app confirms now, before the call).
   kb_page_history  limit, page with no AI changes, unknown page
 
 Each case builds its own page through the BookStack API and everything goes to
@@ -144,7 +146,7 @@ def top(content: str) -> dict:
 
 
 def removes_line(box: str) -> str:
-    """The 'Removes: ...' line of a confirmation box, or ''."""
+    """The 'Removes: ...' line of a returned diff, or ''."""
     return next((ln for ln in box.split("\n") if ln.startswith("Removes:")), "")
 
 
@@ -235,7 +237,7 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
           d.get("status") == "saved" and ps[i - 1] == "Inserted before the intro."
           and ps[i + 1:i + 3] == ["Inserted after the intro.", "Second insert after the intro."],
           json.dumps(ps[:8]))
-    check("insert: box shows each new paragraph as an added line",
+    check("insert: the diff shows each new paragraph as an added line",
           "+ Inserted before the intro." in asker.messages[-1] and "+ Inserted after the intro." in asker.messages[-1]
           and "+ Second insert after the intro." in asker.messages[-1], asker.messages[-1][:400])
     check("inserting around a paragraph keeps its anchor", blk(q, "Intro paragraph")["src"] == intro["src"])
@@ -260,7 +262,7 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
         {"op": "str_replace", "old": "Detail paragraph 3.", "new": "Detail paragraph three."},
         {"op": "str_replace", "old": "\n\n" + txt(q, "Detail paragraph 8."), "new": ""}])
     q2 = await read(a, pid)
-    check("several ops in one call: one save, one box, one revision",
+    check("several ops in one call: one save, one diff, one revision",
           d.get("status") == "saved" and d.get("revision") == q["page"]["revision"] + 1
           and "- alpha\n- beta\n- gamma" in q2["text"] and has(q2, "Detail paragraph three.")
           and not has(q2, "Detail paragraph 8."), json.dumps(d))
@@ -277,7 +279,7 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
     r, d, text = await edit(a, pid, [{"op": "str_replace", "old": gloves,
                                       "new": '<p class="callout warning">Wear gloves and goggles.</p>'}])
     raw = bs_page(pid)["raw_html"]
-    check("callout takes HTML: saved with callout class, exactly as the box showed",
+    check("callout takes HTML: saved with callout class, exactly as the diff shows",
           d.get("status") == "saved" and 'class="callout warning"' in raw and "goggles" in raw
           and '+ <p class="callout warning">Wear gloves and goggles.</p>' in asker.messages[-1],
           raw[raw.find("goggles") - 120:raw.find("goggles") + 60])
@@ -319,48 +321,29 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
     check("page tags kept, ai-edited added once", ("system", "SCADA") in tags
           and [n for n, _ in tags].count("ai-edited") == 1, str(tags))
 
-    # page changed in BookStack while the box is open -> revision_conflict after accept, nothing written
-    class Meddler(Asker):
-        async def __call__(self, context, params):
-            raw = bs_page(pid)
-            httpx.put(f"{API}/pages/{pid}", headers=BS_AUTH,
-                      json={"html": raw["raw_html"] + "<p>A colleague added this meanwhile.</p>"}).raise_for_status()
-            return await super().__call__(context, params)
+    # a colleague changes the page in BookStack after the agent read it -> revision_conflict, nothing written
     q = await read(a, pid)
-    before = bs_page(pid)["revision_count"]
-    meddler = Meddler()
-    async with Agent(a.url, KEYS["agent-admin"], meddler, EMPLOYEE) as m:
-        r, d, text = await edit(m, pid, [top("Racing edit.")], rev=q["page"]["revision"])
     raw = bs_page(pid)
-    check("page changed while the box was open -> revision_conflict after accept, colleague's text kept",
-          err(r, text, "revision_conflict") and raw["revision_count"] == before + 1
+    httpx.put(f"{API}/pages/{pid}", headers=BS_AUTH,
+              json={"html": raw["raw_html"] + "<p>A colleague added this meanwhile.</p>"}).raise_for_status()
+    before = bs_page(pid)["revision_count"]
+    r, d, text = await edit(a, pid, [top("Racing edit.")], rev=q["page"]["revision"])
+    raw = bs_page(pid)
+    check("page changed after it was read -> revision_conflict, colleague's text kept",
+          err(r, text, "revision_conflict") and raw["revision_count"] == before
           and "Racing edit." not in raw["raw_html"] and "meanwhile" in raw["raw_html"], text)
 
     # the colleague changes the very text being replaced: still revision_conflict, not no_match
     q = await read(a, pid)
-
-    class Rewriter(Asker):
-        async def __call__(self, context, params):
-            raw = bs_page(pid)
-            httpx.put(f"{API}/pages/{pid}", headers=BS_AUTH,
-                      json={"html": raw["raw_html"].replace("meanwhile", "in the meantime")}).raise_for_status()
-            return await super().__call__(context, params)
-    async with Agent(a.url, KEYS["agent-admin"], Rewriter(), EMPLOYEE) as m:
-        r, d, text = await edit(m, pid, [{"op": "str_replace", "old": "meanwhile", "new": "later"}],
-                                rev=q["page"]["revision"])
-    check("the replaced text changed while the box was open -> revision_conflict, not no_match",
+    raw = bs_page(pid)
+    httpx.put(f"{API}/pages/{pid}", headers=BS_AUTH,
+              json={"html": raw["raw_html"].replace("meanwhile", "in the meantime")}).raise_for_status()
+    r, d, text = await edit(a, pid, [{"op": "str_replace", "old": "meanwhile", "new": "later"}],
+                            rev=q["page"]["revision"])
+    check("the replaced text changed after it was read -> revision_conflict, not no_match",
           err(r, text, "revision_conflict") and "in the meantime" in bs_page(pid)["raw_html"], text)
 
-    # closing the box (cancel) = declined, nothing written
-    rev = bs_page(pid)["revision_count"]
-    asker.answer = "cancel"
-    r, d, text = await edit(a, pid, [top("Cancelled.")])
-    asker.answer = "accept"
-    check("closing the box -> declined (answer cancel), nothing written",
-          d.get("status") == "declined" and d.get("answer") == "cancel" and bs_page(pid)["revision_count"] == rev,
-          json.dumps(d))
-
-    # limits and bad input (none of these may ask the person)
+    # limits and bad input (none of these may write)
     q = await read(a, pid)
     n0 = len(asker.messages)
     p1 = txt(q, "Detail paragraph 1.")
@@ -395,7 +378,7 @@ async def edit_page_cases(a: Agent, asker: Asker, pages: Pages):
     q = await read(a, pid)
     found = [x for x in paras(q) if x.startswith("Scratch note")]
     r, d, text = await edit(a, pid, [{"op": "str_replace", "old": x + "\n\n", "new": ""} for x in notes])
-    check("six deletes in one call -> saved, all six in the box",
+    check("six deletes in one call -> saved, all six in the diff",
           len(found) == 6 and d.get("status") == "saved" and asker.messages[-1].count("- Scratch note") == 6
           and "Scratch note" not in bs_page(pid)["raw_html"], text)
 
@@ -428,7 +411,7 @@ async def media_cases(a: Agent, asker: Asker, pages: Pages):
     raw = bs_page(pid)["raw_html"]
     check("media str_replace: saved to a new YouTube video, BookStack keeps the iframe",
           d.get("status") == "saved" and "youtube.com/embed/bbbb2222" in raw and "aaaa1111" not in raw, text)
-    check("media box shows the old and new embed",
+    check("media diff shows the old and new embed",
           "- <iframe" in asker.messages[-1] and "aaaa1111" in asker.messages[-1]
           and "+ <iframe" in asker.messages[-1] and "bbbb2222" in asker.messages[-1], asker.messages[-1][:400])
     yt_change = d.get("change_id")
@@ -443,16 +426,16 @@ async def media_cases(a: Agent, asker: Asker, pages: Pages):
     r, _, text = await edit(a, pid, [{"op": "str_replace", "old": vm_line, "new":
                                       '<iframe src="https://player.vimeo.com/video/333" onload="steal()"></iframe>'}])
     check("media replace with an event handler -> unsafe_html", err(r, text, "unsafe_html"), text)
-    check("refused media edits never ask the person", len(asker.messages) == n0, str(len(asker.messages) - n0))
+    check("refused media edits never write", len(asker.messages) == n0, str(len(asker.messages) - n0))
 
-    # replacing the video with text removes the embed: the box says so (declined here, nothing written)
-    rev = bs_page(pid)["revision_count"]
-    asker.answer = "decline"
+    # replacing the video with text removes the embed: the diff opens with it; then undone
+    before_html = bs_page(pid)["raw_html"]
     r, d, text = await edit(a, pid, [{"op": "str_replace", "old": vm_line, "new": "A plain sentence."}])
-    asker.answer = "accept"
-    check("media replaced with text: box opens with what it removes, declined writes nothing",
-          d.get("status") == "declined" and "vimeo.com/video/222" in removes_line(asker.messages[-1])
-          and bs_page(pid)["revision_count"] == rev, asker.messages[-1][:300])
+    check("media replaced with text: saved, the diff opens with what it removes",
+          d.get("status") == "saved" and "vimeo.com/video/222" in removes_line(asker.messages[-1]), asker.messages[-1][:300])
+    r, u, text = await a.call("undo_change", change_id=d.get("change_id"))
+    check("... and undo brings the video back exactly", u.get("status") == "undone"
+          and bs_page(pid)["raw_html"] == before_html, text)
 
     r, d, text = await edit(a, pid, [{"op": "str_replace", "old": vm_line, "new":
                                       '<iframe src="https://player.vimeo.com/video/333" '
@@ -473,7 +456,7 @@ async def media_cases(a: Agent, asker: Asker, pages: Pages):
     check("insert a new YouTube embed: saved, reads back as a media block",
           d.get("status") == "saved" and "youtube-nocookie.com/embed/cccc3333" in raw
           and blk(p3, "cccc3333")["type"] == "media" and "Start with the overview" in raw, text)
-    check("insert box shows the new embed", "+ <iframe" in asker.messages[-1]
+    check("insert diff shows the new embed", "+ <iframe" in asker.messages[-1]
           and "cccc3333" in asker.messages[-1], asker.messages[-1][:400])
     n0 = len(asker.messages)
     r, _, text = await edit(a, pid, [{"op": "insert", "line": k,
@@ -482,7 +465,7 @@ async def media_cases(a: Agent, asker: Asker, pages: Pages):
     r, _, text = await edit(a, pid, [{"op": "insert", "line": k, "content":
                                       '\nLook <iframe src="https://evil.example.net/x"></iframe> here.'}])
     check("off-list embed inside a sentence -> embed_not_allowed", err(r, text, "embed_not_allowed"), text)
-    check("refused inserts never ask the person", len(asker.messages) == n0)
+    check("refused inserts never write", len(asker.messages) == n0)
     r, d, text = await edit(a, pid, [{"op": "insert", "line": k, "content":
                                       '\nLook <iframe src="https://www.youtube.com/embed/dddd4444"></iframe> here.'}])
     p4 = await read(a, pid)
@@ -534,28 +517,25 @@ async def replace_page_cases(a: Agent, asker: Asker, pages: Pages):
     q_rev = q["page"]["revision"]
     keep_all = q["text"]
     r, d, text = await a.call("replace_page", page_id=pid, base_revision=q_rev, content=keep_all)
-    check("replace_page with the text as read: box says nothing changed",
+    check("replace_page with the text as read: the diff says nothing changed",
           d.get("status") == "saved" and "(no change to the content)" in asker.messages[-1], asker.messages[-1][-200:])
     r, d, text = await a.call("replace_page", page_id=pid, base_revision=bs_page(pid)["revision_count"],
                               content=q["text"])
-    check("replace_page with the page text exactly as read: box says nothing changed",
+    check("replace_page with the page text exactly as read: the diff says nothing changed",
           d.get("status") == "saved" and "(no change to the content)" in asker.messages[-1], asker.messages[-1][-200:])
     q_rev = bs_page(pid)["revision_count"]
 
-    # decline: nothing written and the staged image is not stored
+    # refused: nothing written and the staged image is not stored
     _, up2, _ = await a.call("upload_image", image=image_b64("PNG"), mime_type="image/png", name="unused", alt="Unused")
-    asker.answer = "decline"
     r, d, text = await a.call("replace_page", page_id=pid, base_revision=q_rev,
-                              content=keep_all + f"\n\n![Unused]({up2['ref']})")
-    asker.answer = "accept"
-    check("replace_page declined: nothing written, staged image not stored",
-          d.get("status") == "declined" and bs_page(pid)["revision_count"] == q_rev and len(gallery(pid)) == 1,
-          json.dumps(d))
+                              content=keep_all + f"\n\n![Unused]({up2['ref']})\n\n<script>x()</script>")
+    check("replace_page refused: nothing written, staged image not stored",
+          err(r, text, "unsafe_html") and bs_page(pid)["revision_count"] == q_rev and len(gallery(pid)) == 1, text)
 
-    # a long rewrite is shortened in the box
+    # a long rewrite gets a shortened diff
     big = keep_all + "\n\n" + "\n\n".join(f"Added line {i}. {LONG}" for i in range(60))
     r, d, text = await a.call("replace_page", page_id=pid, base_revision=q_rev, content=big)
-    check("very long change: box is shortened with a note, save still complete",
+    check("very long change: the diff is shortened with a note, save still complete",
           d.get("status") == "saved" and "change too long" in asker.messages[-1] and len(asker.messages[-1]) < 7000
           and "Added line 59." in bs_page(pid)["raw_html"], str(len(asker.messages[-1])))
 
@@ -621,7 +601,7 @@ async def markdown_page_cases(a: Agent, asker: Asker, pages: Pages):
     check("str_replace on a Markdown page: stored source differs only in that text",
           d.get("status") == "saved" and after["markdown"] == md.replace("Last paragraph.", "Final paragraph."),
           repr(after.get("markdown", "")[-200:]))
-    check("confirmation box shows a source line diff",
+    check("the result shows a source line diff",
           "- Last paragraph." in asker.messages[-1] and "+ Final paragraph." in asker.messages[-1]
           and "… line" in asker.messages[-1], asker.messages[-1])
     html = after["html"]
@@ -656,7 +636,7 @@ async def markdown_page_cases(a: Agent, asker: Asker, pages: Pages):
     cur = m
     rev = after["revision_count"]
 
-    # refused changes: nothing is asked, nothing written
+    # refused changes: nothing written
     n_asked = len(asker.messages)
     refused = [
         ("embed_not_allowed", "iframe from a host off the list",
@@ -678,18 +658,11 @@ async def markdown_page_cases(a: Agent, asker: Asker, pages: Pages):
     for code, name, ops in refused:
         r, _, text = await a.call("edit_page", page_id=pid, base_revision=rev, ops=ops)
         check(f"Markdown page refuses {name} -> {code}", err(r, text, code), text)
-    check("refused Markdown edits ask nothing and write nothing",
+    check("refused Markdown edits write nothing",
           len(asker.messages) == n_asked and bs_page(pid)["revision_count"] == rev and bs_page(pid)["markdown"] == cur)
     r, _, text = await a.call("edit_page", page_id=pid, base_revision=rev - 1,
                               ops=[{"op": "str_replace", "old": "Final paragraph.", "new": "Stale."}])
     check("stale revision on a Markdown page -> revision_conflict", err(r, text, "revision_conflict"), text)
-
-    # declined: nothing written
-    asker.answer = "decline"
-    r, d, text = await a.call("edit_page", page_id=pid, base_revision=rev,
-                              ops=[{"op": "str_replace", "old": "Final paragraph.", "new": "Declined."}])
-    asker.answer = "accept"
-    check("declined Markdown edit writes nothing", d.get("status") == "declined" and bs_page(pid)["markdown"] == cur, text)
 
     # replace_page with the whole source
     new_src = cur.replace("## Notes", "## Remarks").replace("* first item\n", "")
@@ -697,20 +670,20 @@ async def markdown_page_cases(a: Agent, asker: Asker, pages: Pages):
     after = bs_page(pid)
     check("replace_page on a mixed Markdown page stores the source as sent",
           d.get("status") == "saved" and after["markdown"] == new_src, repr(after.get("markdown", "")[:200]))
-    # dropping the include is allowed, but the box names it first (declined here)
+    # dropping the include is allowed, and the diff names it first
     _, rp, _ = await a.call("read_page", page_id=pid)
-    asker.answer = "decline"
     r, dd, text = await a.call("replace_page", page_id=pid, base_revision=after["revision_count"],
                                content=rp["source"].replace(f"{{{{@{other}}}}}\n\n", ""))
-    asker.answer = "accept"
-    check("replace_page dropping the include: box says 'Removes: page include', declined writes nothing",
-          dd.get("status") == "declined" and removes_line(asker.messages[-1]) == f"Removes: page include {{{{@{other}}}}}"
-          and bs_page(pid)["markdown"] == new_src, asker.messages[-1][:300])
+    check("replace_page dropping the include: saved, the diff says 'Removes: page include'",
+          dd.get("status") == "saved" and removes_line(asker.messages[-1]) == f"Removes: page include {{{{@{other}}}}}",
+          asker.messages[-1][:300])
 
-    # undo walks back exactly
-    r, u, text = await a.call("undo_change", change_id=d.get("change_id"))
+    # undo walks back exactly; the older change can no longer be undone
+    r, u, text = await a.call("undo_change", change_id=dd.get("change_id"))
     check("undo a Markdown replace: source back byte for byte", u.get("status") == "undone"
-          and bs_page(pid)["markdown"] == cur, text)
+          and bs_page(pid)["markdown"] == new_src, text)
+    r, _, text = await a.call("undo_change", change_id=d.get("change_id"))
+    check("undo of the older Markdown replace after later changes -> undo_conflict", err(r, text, "undo_conflict"), text)
     _, h, _ = await a.call("kb_page_history", page_id=pid)
     check("history lists the Markdown page changes",
           {c["change_id"] for c in h["changes"]} >= {first.get("change_id"), d.get("change_id")}, json.dumps(h)[:300])
@@ -740,7 +713,7 @@ async def create_page_cases(a: Agent, asker: Asker, pages: Pages):
     check("create_page in a chapter: placed in that chapter and its book",
           d.get("status") == "saved" and raw.get("chapter_id") == ch["id"] and raw.get("book_id") == ch["book_id"],
           json.dumps(d))
-    check("create_page box names book > chapter", f"> {ch['name']}" in asker.messages[-1], asker.messages[-1][:200])
+    check("create_page diff names book > chapter", f"> {ch['name']}" in asker.messages[-1], asker.messages[-1][:200])
     check("create_page reuses an existing gallery image", "/uploads/images/" in raw.get("raw_html", ""),
           gal_ref)
     _, s, _ = await a.call("kb_search", query=f"zebra-valve inspection {stamp}", top_k=3)
@@ -755,12 +728,6 @@ async def create_page_cases(a: Agent, asker: Asker, pages: Pages):
         pass
 
     n_pages = httpx.get(f"{API}/pages", headers=BS_AUTH, params={"count": 1}).json()["total"]
-    asker.answer = "decline"
-    r, d, text = await a.call("create_page", book_id=1, name=f"{PREFIX}declined {stamp}", markdown="Text.")
-    asker.answer = "accept"
-    check("create_page declined: no page created", d.get("status") == "declined"
-          and httpx.get(f"{API}/pages", headers=BS_AUTH, params={"count": 1}).json()["total"] == n_pages, json.dumps(d))
-
     n0 = len(asker.messages)
     r, _, text = await a.call("create_page", name=f"{PREFIX}nowhere", markdown="Text.")
     check("create_page without book or chapter -> bad_op", err(r, text, "bad_op"), text)
@@ -773,7 +740,9 @@ async def create_page_cases(a: Agent, asker: Asker, pages: Pages):
     r, _, text = await a.call("create_page", book_id=1, name=f"{PREFIX}outside img",
                               markdown="![x](https://example.com/a.png)")
     check("create_page with an outside image -> unknown_image", err(r, text, "unknown_image"), text)
-    check("create_page bad input never asks the person", len(asker.messages) == n0, str(len(asker.messages) - n0))
+    check("create_page bad input creates nothing", len(asker.messages) == n0
+          and httpx.get(f"{API}/pages", headers=BS_AUTH, params={"count": 1}).json()["total"] == n_pages,
+          str(len(asker.messages) - n0))
 
     async with Agent(a.url, KEYS["agent-contractor"], Asker(), "casey@example.com") as c:
         r, _, text = await c.call("create_page", book_id=1, name=f"{PREFIX}contractor", markdown="Text.")
@@ -814,11 +783,9 @@ async def upload_cases(a: Agent, asker: Asker, pages: Pages, mcp_url: str):
     async with Agent(mcp_url, KEYS["agent-admin"], Asker(), "someone.else@example.com") as other:
         r, _, text = await edit(other, pid, [top(f"![x]({up['ref']})")])
         check("someone else's staged image -> unknown_image", err(r, text, "unknown_image"), text)
-    # declined edit with a staged image stores nothing; the same ref still works afterwards
-    asker.answer = "decline"
-    r, d, _ = await edit(a, pid, [top(f"![Mine]({up['ref']})")])
-    asker.answer = "accept"
-    check("declined edit: staged image not stored", d.get("status") == "declined" and len(gallery(pid)) == 0)
+    # a refused edit with a staged image stores nothing; the same ref still works afterwards
+    r, d, text = await edit(a, pid, [top(f"![Mine]({up['ref']})\n\n<script>x()</script>")])
+    check("refused edit: staged image not stored", err(r, text, "unsafe_html") and len(gallery(pid)) == 0, text)
     r, d, text = await edit(a, pid, [top(f"![Mine]({up['ref']})")])
     check("same staged ref works on the next try", d.get("status") == "saved" and len(gallery(pid)) == 1, text)
     r, d, text = await edit(a, pid, [top(f"![Mine again]({up['ref']})")])
@@ -867,16 +834,16 @@ async def undo_and_history_cases(a: Agent, asker: Asker, pages: Pages, mcp_url: 
           u.get("status") == "undone" and bs_page(pid)["raw_html"] == original
           and bs_page(pid)["revision_count"] == before_undo + 1, text)
 
-    # client_approval key undoes its own change
-    async with Agent(mcp_url, KEYS["agent-approval"], None, EMPLOYEE) as lc:
-        p = await read(lc, pid)
-        r, d, text = await edit(lc, pid, [top("From the approval client.")],
+    # a second key (the gateway's) undoes its own change, and history shows its person
+    async with Agent(mcp_url, KEYS["gateway"], None, "pat@example.com") as gw:
+        p = await read(gw, pid)
+        r, d, text = await edit(gw, pid, [top("From the second key.")],
                                 rev=p["page"]["revision"])
-        r, u, text = await lc.call("undo_change", change_id=d.get("change_id"))
-        check("client_approval key can undo its own change", u.get("status") == "undone", text)
-        _, h, _ = await lc.call("kb_page_history", page_id=pid)
-        check("history shows confirmed_by client_approval",
-              any(c["confirmed_by"] == "client_approval" for c in h["changes"]), json.dumps(h["changes"])[:300])
+        r, u, text = await gw.call("undo_change", change_id=d.get("change_id"))
+        check("a second key can undo its own change", u.get("status") == "undone", text)
+        _, h, _ = await gw.call("kb_page_history", page_id=pid)
+        check("history shows the person from X-KB-User on that key",
+              any(c["employee"] == "pat@example.com" for c in h["changes"]), json.dumps(h["changes"])[:300])
 
     # history: newest first, limit, undo revision recorded
     _, h, _ = await a.call("kb_page_history", page_id=pid, limit=2)

@@ -23,7 +23,7 @@ import httpx
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp_types import CallToolResult, ImageContent, TextContent
+from mcp_types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -111,9 +111,14 @@ mcp = MCPServer(
         "open pages with read_page, and cite each page you used by its url (every search result and "
         "read_page carry the page's BookStack url), for example as a Markdown link. "
         "To change a page, read it, then call edit_page (str_replace or insert-at-line on the page text) or replace_page with the "
-        "revision you read; the person confirms the change in their chat app before it is saved. "
-        "undo_change reverts one of your saved changes."),
+        "revision you read. Write tools are marked readOnlyHint false: describe the change to the person and call "
+        "them only after they agree. undo_change reverts one of your saved changes."),
 )
+
+# Tool annotations: apps that read them ask the person before any tool that is not read-only.
+READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 
 # ---- search --------------------------------------------------------------
@@ -164,7 +169,7 @@ def _sources_text(results: list[dict]) -> str:
     return "\n".join(parts).strip()
 
 
-@mcp.tool(description=(
+@mcp.tool(annotations=READ, description=(
     "Search the knowledge base. mode=hybrid (default) combines keyword and semantic search "
     "and returns passages as blocks under each page's url, which is what you cite. mode=keyword uses only "
     "full-text search. mode=native uses BookStack's own search (good for exact titles, "
@@ -202,7 +207,7 @@ async def kb_search(
 
 
 # ---- browse ----------------------------------------------------------------
-@mcp.tool(description=(
+@mcp.tool(annotations=READ, description=(
     "Browse the knowledge base structure. No arguments: list shelves and books. "
     "book_id: the book's chapters and pages. chapter_id: the chapter's pages."))
 async def kb_browse(ctx: Context, book_id: int | None = None, chapter_id: int | None = None) -> CallToolResult:
@@ -284,7 +289,7 @@ async def load_page(bs: BookStack, page_id: int, with_images: bool = True) -> tu
     return meta, blocks, resolver
 
 
-@mcp.tool(description=(
+@mcp.tool(annotations=READ, description=(
     "Read a page. Pass page_id or a BookStack page url. The page comes as numbered lines of text (the number "
     "and tab are not part of the text); edit it with edit_page (str_replace or insert-at-line) or "
     "replace_page. page.editor says how the page is stored.\n"
@@ -380,7 +385,7 @@ def _read_markdown(meta: dict, view_range: list[int] | None) -> CallToolResult:
 
 
 # ---- view_image --------------------------------------------------------------
-@mcp.tool(description=(
+@mcp.tool(annotations=READ, description=(
     "Return an image from the knowledge base so a vision-capable model can look at it. "
     "image_ref is a kb://img/N reference from read_page or kb_search. Only call this if "
     "you can see images; otherwise rely on the alt text."))
