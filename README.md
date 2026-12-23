@@ -21,6 +21,7 @@ kb_mcp/
   writes.py       edit planning for block pages: text edits / whole-page rewrite / new page, safety rules, the diff shown to people
   mdsource.py     Markdown-editor pages: the source with line numbers, text edits, the same safety rules, a line diff
   edits.py        edit tools: confirmation, revision check, write, change log, undo, page history
+pyproject.toml, uv.lock     dependencies; uv.lock pins every version for local runs and the Docker image
 docker-compose.yml          production: kb-db + kb-mcp
 docker-compose.testbed.yml  local testing: BookStack + MariaDB
 testbed/seed.py             fills the test BookStack with sample content, accounts, a restricted book and a webhook
@@ -80,22 +81,30 @@ Permissions: every MCP key is bound to one BookStack account's API token. Search
 
 ## Run it locally (test environment)
 
-Needs Docker and Python 3.11+ (for the seed script and the tests).
+Needs Docker, [uv](https://docs.astral.sh/uv/) and Python 3.13 (uv can install it: `uv python install 3.13`). The Docker image installs the same locked versions as `uv sync`.
 
 ```bash
-cp .env.example .env          # for testing, fill in the three BOOKSTACK_* values, KB_DB_PASSWORD and WEBHOOK_SECRET
-                              # APP_KEY: echo "base64:$(head -c32 /dev/urandom | base64)"
-                              # the testbed WEBHOOK_SECRET must match testbed/seed.py (dev-webhook-secret)
-                              # EMBEDDING_PROVIDER=hash, EMBEDDING_DIM=384
+uv sync                       # creates .venv with the exact versions in uv.lock
+cp .env.example .env          # then, for the testbed, set:
+                              #   COMPOSE_PROJECT_NAME=kb-mcp       (seed.py and the tests use the kb-mcp-* container names)
+                              #   BOOKSTACK_DB_PASSWORD=bookstack-dev-pass   WEBHOOK_SECRET=dev-webhook-secret   (hardcoded in seed.py)
+                              #   BOOKSTACK_DB_ROOT_PASSWORD and KB_DB_PASSWORD: any value
+                              #   BOOKSTACK_APP_KEY: echo "base64:$(head -c32 /dev/urandom | base64)"
+                              #   BOOKSTACK_PUBLIC_URL=http://localhost:6875   (page links agents cite)
+                              #   EMBEDDING_PROVIDER=hash   EMBEDDING_DIM=384
 docker compose -f docker-compose.yml -f docker-compose.testbed.yml up -d bookstack-db bookstack kb-db
 # wait until http://localhost:6875 opens (admin@admin.com / password), then create an admin API token:
 #   in BookStack: avatar > My Account > Access & Security > API Tokens,
 #   and save it to config/.seed-admin-token.json: {"token_id": "...", "token_secret": "..."}
-pip install -r requirements.txt
-python testbed/seed.py        # sample content, a Contractor account, a restricted book, tokens, webhook; writes config/keys.json
+uv run python testbed/seed.py # sample content, a Contractor account, a restricted book, tokens, webhook; writes config/keys.json
 docker compose -f docker-compose.yml -f docker-compose.testbed.yml up -d --build
-python tests/e2e_test.py --webhook
+uv run python tests/writes_test.py          # offline, no BookStack needed
+uv run python tests/e2e_test.py --webhook
+uv run python tests/edit_test.py
+uv run python tests/scenarios_test.py
 ```
+
+To change a dependency, edit `pyproject.toml` (or run `uv add <package>`), then `uv lock` and commit both files.
 
 ## Connect to your BookStack
 
@@ -122,13 +131,13 @@ To try editing in Claude Code, connect and say "change the maximum shelve time o
 
 Other clients (Cursor, the OpenAI Agents SDK, LangChain's MCP adapters, your own code) use the same URL and headers; plain JSON-RPC over HTTP works too.
 
-## Test results (2026-12-16, full local Docker Compose stack)
+## Test results (2026-12-23, full local Docker Compose stack)
 
 ```bash
-python tests/e2e_test.py --webhook                 # 34 passed
-python tests/edit_test.py                          # 51 passed
-python tests/writes_test.py                        # 137 passed
-python tests/scenarios_test.py                     # 135 passed
+uv run python tests/e2e_test.py --webhook                 # 34 passed
+uv run python tests/edit_test.py                          # 51 passed
+uv run python tests/writes_test.py                        # 137 passed
+uv run python tests/scenarios_test.py                     # 135 passed
 ```
 
 Planner (writes_test.py, offline): unsafe content refused on every path; str_replace inside a block, across a Markdown and an HTML block, and across a list and the next paragraph, rebuilding only the blocks it reaches; joining blocks across the blank line; inserting a new block between blank lines; headings keep their link target and colour, paragraphs keep `target="_blank"`, `<u>`, `<mark>`, `<sub>` and `<sup>`; text next to an inline video is editable and the video goes back as stored; a lone iframe keeps its wrapper and anchor; diagrams, objects and includes moved and removed (listed under "Removes:"), copies and made-up tokens refused, cuts into a token refused; includes of invisible pages and of the page itself refused; unbalanced HTML refused; replace_page with the text as read changes nothing, rebuilds only changed blocks, keeps an HTML block sent back as read and lists what it removes; Markdown-editor pages edited on their source with the same checks.
