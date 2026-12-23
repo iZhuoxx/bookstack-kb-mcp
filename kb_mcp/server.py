@@ -24,7 +24,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import CallToolResult, ImageContent, TextContent, ToolAnnotations
-from pydantic import Field
+from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -122,18 +122,44 @@ DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorl
 
 
 # ---- search --------------------------------------------------------------
-async def _search(cred: BookStackCredential, query: str, top_k: int, book_id: int | None) -> list[dict]:
+MAX_SUBQUERY_HITS = 40      # passages each sub-query contributes to the fusion
+FIRST_WEIGHT = 2.0          # the first sub-query counts double in the fusion
+
+
+class SubQuery(BaseModel):
+    type: Literal["lex", "vec", "hyde"] = Field(description=(
+        "lex: exact terms (names, codes, tags); supports \"a phrase\", -excluded words and OR. "
+        "vec: the question in plain words. hyde: a short passage that looks like the expected answer."))
+    query: str = Field(min_length=1, max_length=1000)
+
+
+async def _search(cred: BookStackCredential, searches: list[SubQuery], top_k: int,
+                  book_id: int | None) -> tuple[list[dict], list[str]]:
+    """Run each sub-query on its backend, fuse with weighted RRF, keep a few passages per page.
+    Returns the results and the labels of sub-queries that could not run."""
     s = st()
     visible = sorted(await s.visible_ids(cred))
     if not visible:
-        return []
-    kw = await s.db.keyword(query, visible, book_id, 40)
-    ranked, labels = [kw], ["keyword"]
-    if s.embedder:
-        emb = (await s.embedder.embed([query]))[0]
-        ranked.append(await s.db.vector(emb, visible, book_id, 40))
-        labels.append("vector")
-    hits = rrf(*ranked, labels=labels)
+        return [], []
+    ranked, labels, weights, skipped = [], [], [], []
+    to_embed = [(n, q) for n, q in enumerate(searches, 1) if q.type in ("vec", "hyde")]
+    vectors = {}
+    if to_embed and s.embedder:
+        embs = await s.embedder.embed([q.query for _, q in to_embed])
+        vectors = {n: e for (n, _), e in zip(to_embed, embs)}
+    for n, q in enumerate(searches, 1):
+        label = f"{q.type}#{n}"
+        if q.type == "lex":
+            rows = await s.db.keyword(q.query, visible, book_id, MAX_SUBQUERY_HITS)
+        elif n in vectors:
+            rows = await s.db.vector(vectors[n], visible, book_id, MAX_SUBQUERY_HITS)
+        else:
+            skipped.append(label)          # no embedding model configured
+            continue
+        ranked.append(rows)
+        labels.append(label)
+        weights.append(FIRST_WEIGHT if n == 1 else 1.0)
+    hits = rrf(*ranked, labels=labels, weights=weights)
     per_page: dict[int, int] = {}
     chosen = []
     for h in hits:
@@ -155,7 +181,7 @@ async def _search(cred: BookStackCredential, query: str, top_k: int, book_id: in
             "score": round(h.score, 5), "matched_by": h.matched_by,
             "blocks": [{"type": b["type"], "content": b["content"]} for b in r["blocks"]],
         })
-    return out
+    return out, skipped
 
 
 def _sources_text(results: list[dict]) -> str:
@@ -170,40 +196,37 @@ def _sources_text(results: list[dict]) -> str:
 
 
 @mcp.tool(annotations=READ, description=(
-    "Search the knowledge base. mode=hybrid (default) combines keyword and semantic search "
-    "and returns passages as blocks under each page's url, which is what you cite. mode=keyword uses only "
-    "full-text search. mode=native uses BookStack's own search (good for exact titles, "
-    "tags like [system=SCADA], or {type:page}); it returns pages, not passages."))
+    "Search the knowledge base. Split what you need into typed sub-queries (1 to 6); the first counts double:\n"
+    "- lex: exact terms such as names, codes and tags. Full-text search; supports \"a phrase\", -excluded words "
+    "and OR; all other words must appear.\n"
+    "- vec: the question in plain words (semantic search).\n"
+    "- hyde: a short passage that looks like the answer you expect (semantic search).\n"
+    'Example: {"searches": [{"type": "lex", "query": "\\"shelf time\\" limit"}, '
+    '{"type": "vec", "query": "how long can parts stay on the shelf"}, '
+    '{"type": "hyde", "query": "Parts may stay on the shelf for at most 2 hours before they are logged."}]}\n'
+    "A plain `query` instead runs as one lex and one vec sub-query. Results are passages under each page's url, "
+    "which is what you cite; matched_by says which sub-queries found each one. Only pages your account can see "
+    "are searched."))
 async def kb_search(
-    query: Annotated[str, Field(description="What to look for, in natural language or keywords.")],
     ctx: Context,
+    searches: Annotated[list[SubQuery] | None, Field(min_length=1, max_length=6, description=(
+        "Typed sub-queries, most important first."))] = None,
+    query: Annotated[str | None, Field(min_length=1, max_length=1000, description=(
+        "A plain query, for callers that do not split: runs as lex and vec."))] = None,
     top_k: Annotated[int, Field(ge=1, le=20, description="How many passages to return.")] = 8,
     book_id: Annotated[int | None, Field(description="Only search inside this book.")] = None,
-    mode: Literal["hybrid", "keyword", "native"] = "hybrid",
 ) -> CallToolResult:
-    cred = caller(ctx)
-    s = st()
-    if mode == "native":
-        try:
-            data = await s.bs(cred).get("search", {"query": query, "count": top_k})
-        except BookStackError as e:
-            raise bs_error(e)
-        items = [{"type": d["type"], "id": d["id"], "name": d["name"], "url": d.get("url"),
-                  "book_id": d.get("book_id"),
-                  "preview": re.sub(r"<[^>]+>", "", (d.get("preview_html") or {}).get("content", ""))[:300]}
-                 for d in data.get("data", [])]
-        text = "\n".join(f"- {i['type']} {i['id']}: {i['name']} ({i['url']}) {i['preview']}" for i in items)
-        return result(text or "No results.", {"mode": "native", "query": query, "results": items})
-    if mode == "keyword":
-        saved, s.embedder = s.embedder, None
-        try:
-            results = await _search(cred, query, top_k, book_id)
-        finally:
-            s.embedder = saved
-    else:
-        results = await _search(cred, query, top_k, book_id)
+    if bool(searches) == bool(query):
+        raise ToolError("bad_query: pass searches (typed sub-queries) or query (plain text), one of them")
+    subs = searches or [SubQuery(type="lex", query=query), SubQuery(type="vec", query=query)]
+    results, skipped = await _search(caller(ctx), subs, top_k, book_id)
     text = _sources_text(results) if results else "No matching passages."
-    return result(text, {"mode": mode, "query": query, "results": results})
+    if skipped:
+        text += "\n\n(vector search is not configured, so " + ", ".join(skipped) + " did not run)"
+    data = {"searches": [q.model_dump() for q in subs], "results": results}
+    if skipped:
+        data["skipped"] = skipped
+    return result(text, data)
 
 
 # ---- browse ----------------------------------------------------------------

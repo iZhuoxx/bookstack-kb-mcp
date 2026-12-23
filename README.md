@@ -2,7 +2,7 @@
 
 An MCP server that turns a BookStack wiki into a knowledge base any AI agent can use:
 
-- **Read:** hybrid search, page reading and images; agents cite each page by its BookStack url.
+- **Read:** search with typed sub-queries (keyword, semantic and answer-shaped), page reading and images; agents cite each page by its BookStack url.
 - **Edit in conversation:** write tools carry MCP annotations (`readOnlyHint: false`, and `destructiveHint: true` on replace_page and undo_change), so the agent app asks the person before it calls one. Each write returns the diff it saved; every change is logged and can be undone.
 
 ## What's inside
@@ -15,7 +15,7 @@ kb_mcp/
   pagetext.py     the page text of a block page: blocks joined by blank lines, splicing edits into blocks
   chunking.py     blocks -> retrieval chunks, keeping every block's anchor
   embeddings.py   embeddings: any OpenAI-compatible API; "hash" is for offline tests only
-  db.py           Postgres full-text search + pgvector, merged with RRF (k=60)
+  db.py           Postgres full-text search (websearch_to_tsquery) + pgvector, merged with weighted RRF (k=60)
   sync.py         incremental sync from BookStack webhooks + periodic full reconcile
   server.py       MCP server (Streamable HTTP at /mcp), /webhook, /healthz, read tools
   writes.py       edit planning for block pages: text edits / whole-page rewrite / new page, safety rules, the diff shown to people
@@ -25,7 +25,7 @@ pyproject.toml, uv.lock     dependencies; uv.lock pins every version for local r
 docker-compose.yml          production: kb-db + kb-mcp
 docker-compose.testbed.yml  local testing: BookStack + MariaDB
 testbed/seed.py             fills the test BookStack with sample content, accounts, a restricted book and a webhook
-tests/e2e_test.py           end-to-end tests of the read tools (34 checks with --webhook)
+tests/e2e_test.py           end-to-end tests of the read tools (41 checks with --webhook)
 tests/edit_test.py          end-to-end tests of the edit tools (49 checks; creates its own pages and removes them)
 tests/writes_test.py        offline tests of the edit planner (137 checks; no BookStack needed)
 tests/scenarios_test.py     use cases for every write tool (134 checks; creates its own pages and removes them)
@@ -35,10 +35,28 @@ tests/scenarios_test.py     use cases for every write tool (134 checks; creates 
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| kb_search | query, top_k=8, book_id?, mode=hybrid\|keyword\|native | matching passages, each with its page url to cite; as text, `<source type=…>` blocks under each page's url |
+| kb_search | searches[] (1 to 6 of {type: lex\|vec\|hyde, query}) or query, top_k=8, book_id? | matching passages, each with its page url to cite and matched_by (which sub-queries found it); as text, `<source type=…>` blocks under each page's url |
 | kb_browse | book_id? / chapter_id? | shelves, books, chapters and page tree |
 | read_page | page_id or url, view_range? (lines) | page metadata + images and the page as numbered lines: for block pages the page text in enhanced Markdown, for Markdown-editor pages the Markdown source. No block index: the agent cites the page by `page.url` |
 | view_image | image_ref (kb://img/N), max_size=1568 | the image (for multimodal models) |
+
+kb_search takes typed sub-queries, so the calling model expands the query itself and kb-mcp needs no model of its own for that:
+
+| Type | The model writes | Runs on |
+|---|---|---|
+| lex | exact terms: names, codes, tags; `"a phrase"`, `-excluded` words and `OR` work, other words must all appear | Postgres full text (`websearch_to_tsquery`, ranked by `ts_rank_cd`) |
+| vec | the question in plain words | pgvector, cosine distance to the question's embedding |
+| hyde | a short passage that looks like the expected answer | pgvector, cosine distance to that passage's embedding |
+
+```json
+{"searches": [
+  {"type": "lex",  "query": "\"shelf time\" limit"},
+  {"type": "vec",  "query": "how long can parts stay on the shelf"},
+  {"type": "hyde", "query": "Parts may stay on the shelf for at most 2 hours before they are logged."}
+]}
+```
+
+Only pages the caller's BookStack account can see are searched. Each sub-query returns up to 40 passages; the lists are merged with reciprocal rank fusion, score = Σ w / (60 + rank), with w = 2 for the first sub-query and 1 for the rest; at most 3 passages per page are kept and the top `top_k` (at most 20) returned. A plain `query` runs as one lex and one vec sub-query. Each vec or hyde sub-query needs an embedding (one embedding call per search); with `EMBEDDING_PROVIDER=none` they are skipped and the result says so. Full text uses Postgres' `english` configuration (`KB_TS_CONFIG`).
 
 Edit tools:
 
@@ -138,7 +156,7 @@ Other clients (Cursor, the OpenAI Agents SDK, LangChain's MCP adapters, your own
 ## Test results (2026-12-23, full local Docker Compose stack)
 
 ```bash
-uv run python tests/e2e_test.py --webhook                 # 34 passed
+uv run python tests/e2e_test.py --webhook                 # 41 passed
 uv run python tests/edit_test.py                          # 49 passed
 uv run python tests/writes_test.py                        # 137 passed
 uv run python tests/scenarios_test.py                     # 134 passed
@@ -158,9 +176,9 @@ Use cases (scenarios_test.py, 134 checks), tool by tool:
 
 Edit tools (edit_test.py): tool annotations (read tools read-only, replace_page and undo_change destructive); a write saves at once and returns its diff, and the server never asks for a confirmation itself (revision +1, anchors unchanged, new content searchable at once); stale revision, text not found, text found more than once, outside image, an insert past the end, an include of a missing page and HTML cut in half are all refused and nothing is written; a rewrite that drops an include is saved and its diff opens with "Removes: page include"; whole-page rewrite keeps blocks and anchors; undo, undo twice, undo conflict after a later edit, nobody can undo someone else's change, created pages can't be undone; a client without elicitation support writes the same way; an account without edit permission gets not_permitted and the change is logged as failed; a write on the 2026-07-28 protocol needs no confirmation round; Markdown pages are read as source, a str_replace changes only that text, and undo restores the exact original; history records the person from X-KB-User; the BookStack revision summary reads `[AI] edit · employee`; every write logs one JSON line.
 
-Read tools (e2e_test.py, 34 checks with --webhook):
+Read tools (e2e_test.py, 41 checks with --webhook):
 - No key or a wrong key returns 401; the tool list is correct and there is no citation prompt.
-- Hybrid search: a backup question ranks the backup page first, with both keyword and vector hits, and every hit carries its page url; filtering by book; BookStack's native tag search.
+- Search: lex, vec and hyde sub-queries together rank the backup page first, matched_by names the sub-queries, at most 3 passages per page, and every hit carries its page url; a lex phrase, a -excluded word and a lex query with no match; a plain query runs as lex and vec; no query, more than 6 sub-queries and an unknown type are refused; filtering by book.
 - Permissions: a Contractor account can't search or read pages in a restricted book; an admin can.
 - read_page: headings, Markdown, callouts (html blocks), Markdown tables, merged-cell tables (html blocks), code blocks, images `kb://img/1`, draw.io (as a `kb://drawio/` token), page includes `{{@…}}` (not expanded), Markdown-editor pages (read as their source), reading by URL, view_range by line; no block index, the page url to cite.
 - view_image returns a downscaled PNG; an unknown image returns unknown_image.

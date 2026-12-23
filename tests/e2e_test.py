@@ -77,17 +77,43 @@ async def main(mcp_url: str, with_webhook: bool):
         prompts = {p.name for p in (await admin._sess.list_prompts()).prompts}
         check("no citation prompt: pages are cited by url", "citation_protocol" not in prompts, str(prompts))
 
-        # --- search
-        _, d, text = await admin.call("kb_search", query="How often are PLC programs backed up?")
+        # --- search: typed sub-queries
+        _, d, text = await admin.call("kb_search", searches=[
+            {"type": "lex", "query": "PLC backup"},
+            {"type": "vec", "query": "How often are PLC programs backed up?"},
+            {"type": "hyde", "query": "PLC programs are backed up every week to the NAS."}])
         top = d["results"][0]
-        check("hybrid search: backup page ranks first", top["page_id"] == 6, json.dumps(top)[:300])
+        check("typed search: backup page ranks first", top["page_id"] == 6, json.dumps(top)[:300])
+        check("matched_by names the sub-queries that found the passage",
+              set(top["matched_by"]) <= {"lex#1", "vec#2", "hyde#3"} and "lex#1" in top["matched_by"]
+              and any(m.startswith(("vec", "hyde")) for m in top["matched_by"]), str(top["matched_by"]))
         check("search passages carry type and content, no src handle",
               all(set(b) == {"type", "content"} for r in d["results"] for b in r["blocks"]), json.dumps(top["blocks"])[:300])
         check("search text uses <source type> blocks", '<source type="' in text and "src=" not in text)
         check("every search hit carries its page url to cite, also in the text",
               all("/books/" in r["url"] and "/page/" in r["url"] for r in d["results"]) and top["url"] in text,
               json.dumps([r["url"] for r in d["results"]]))
-        check("hybrid search used keyword+vector", set(top["matched_by"]) == {"keyword", "vector"}, str(top["matched_by"]))
+        check("at most 3 passages per page",
+              all(sum(1 for r in d["results"] if r["page_id"] == p) <= 3 for p in page_ids(d["results"])))
+
+        _, d, _ = await admin.call("kb_search", searches=[{"type": "lex", "query": '"engineering NAS"'}])
+        check("lex phrase search finds the exact phrase", page_ids(d["results"]) == {6}, str(page_ids(d["results"])))
+        _, d, _ = await admin.call("kb_search", searches=[{"type": "lex", "query": "backup -Friday"}])
+        check("lex -excluded word drops passages that contain it",
+              all("friday" not in json.dumps(r["blocks"]).lower() for r in d["results"]), str(page_ids(d["results"])))
+        _, d, _ = await admin.call("kb_search", searches=[{"type": "lex", "query": "zzqx nothing like this"}])
+        check("lex with no match returns no results, not an error", d.get("results") == [], json.dumps(d)[:200])
+
+        # a plain query runs as lex + vec
+        _, d, text = await admin.call("kb_search", query="How often are PLC programs backed up?")
+        check("plain query runs as lex#1 and vec#2", [q["type"] for q in d["searches"]] == ["lex", "vec"]
+              and d["results"] and d["results"][0]["page_id"] == 6, json.dumps(d)[:300])
+        r, _, text = await admin.call("kb_search")
+        check("neither searches nor query -> bad_query", r.is_error and "bad_query" in text, text)
+        r, _, text = await admin.call("kb_search", searches=[{"type": "lex", "query": "x"}] * 7)
+        check("more than 6 sub-queries refused", bool(r.is_error), text)
+        r, _, text = await admin.call("kb_search", searches=[{"type": "fuzzy", "query": "x"}])
+        check("unknown sub-query type refused", bool(r.is_error), text)
 
         _, d, _ = await admin.call("kb_search", query="Which VLAN are PLCs on?", top_k=3)
         check("search: VLAN question finds the VLAN standard", 10 in page_ids(d["results"]), str(page_ids(d["results"])))
@@ -101,8 +127,6 @@ async def main(mcp_url: str, with_webhook: bool):
         _, d, _ = await admin.call("kb_search", query="shelving", book_id=2)
         check("book_id filter", all(r["page_id"] in (10, 11) for r in d["results"]), str(page_ids(d["results"])))
 
-        _, d, _ = await admin.call("kb_search", query="[system=SCADA]", mode="native")
-        check("native BookStack search by tag", any(x["id"] == 8 for x in d["results"]), str(d)[:200])
 
         # --- browse
         _, d, _ = await contractor.call("kb_browse")

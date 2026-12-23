@@ -186,18 +186,15 @@ class IndexDB:
 
     # ---- reads -------------------------------------------------------------
     async def keyword(self, query: str, visible: list[int], book_id: int | None, n: int) -> list[dict]:
+        """Full-text search with web-search syntax: "a phrase", -excluded, OR."""
         sql = f"""
-            WITH q AS (SELECT to_tsquery('{self.ts}'::regconfig,
-                         replace(plainto_tsquery('{self.ts}'::regconfig, %s)::text, ' & ', ' | ')) AS q)
+            WITH q AS (SELECT websearch_to_tsquery('{self.ts}'::regconfig, %s) AS q)
             SELECT c.id, c.page_id, ts_rank_cd(c.tsv, q.q) AS score
             FROM chunks c JOIN pages p USING (page_id), q
             WHERE c.tsv @@ q.q AND c.page_id = ANY(%s) AND (%s::int IS NULL OR p.book_id = %s)
             ORDER BY score DESC LIMIT %s"""
         async with self.pool.connection() as c:
-            try:
-                return await (await c.execute(sql, (query, visible, book_id, book_id, n))).fetchall()
-            except Exception:
-                return []   # query with only stop words
+            return await (await c.execute(sql, (query, visible, book_id, book_id, n))).fetchall()
 
     async def vector(self, embedding: list[float], visible: list[int], book_id: int | None, n: int
                      ) -> list[dict]:
@@ -231,11 +228,14 @@ class IndexDB:
         return dict(r)
 
 
-def rrf(*ranked: list[dict], labels: list[str], k: int = RRF_K) -> list[Hit]:
+def rrf(*ranked: list[dict], labels: list[str], weights: list[float] | None = None, k: int = RRF_K) -> list[Hit]:
+    """Reciprocal rank fusion: score = sum of weight / (k + rank), rank counted from 1."""
+    weights = weights or [1.0] * len(ranked)
     scores: dict[int, Hit] = {}
-    for rows, label in zip(ranked, labels):
+    for rows, label, w in zip(ranked, labels, weights):
         for rank, row in enumerate(rows):
             h = scores.setdefault(row["id"], Hit(row["id"], row["page_id"], 0.0, []))
-            h.score += 1.0 / (k + rank + 1)
-            h.matched_by.append(label)
+            h.score += w / (k + rank + 1)
+            if label not in h.matched_by:
+                h.matched_by.append(label)
     return sorted(scores.values(), key=lambda h: h.score, reverse=True)
