@@ -40,5 +40,22 @@ services:
     # No published port: agents reach kb-mcp only through the gateway on the internal network.
     # BookStack's webhook must still reach http://kb-mcp:8080/webhook (see README).
 
+  gateway:
+    build: .
+    command: ["python", "-m", "mcp_gateway", "serve"]
+    depends_on:
+      - kb-mcp
+    environment:
+      GATEWAY_POLICY: /config/policy.yaml
+      GATEWAY_AUDIT_FILE: /audit/gateway-audit.jsonl
+      KB_MCP_KEY: ${KB_MCP_KEY}
+    volumes:
+      - ./config/gateway:/config:ro       # the policy file; reloaded when it changes
+      - gateway-audit:/audit
+    # only on this host: Nginx terminates TLS and proxies /mcp here
+    ports:
+      - "127.0.0.1:8090:8090"
+
 volumes:
   kb-db-data:
+  gateway-audit:

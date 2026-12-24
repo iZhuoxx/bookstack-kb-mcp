@@ -5,3 +5,6 @@ config/.seed-admin-token.json
 certs/*.crt
 __pycache__/
 .venv/
+config/gateway/policy.yaml
+config/dev-gateway-keys.json
+gateway-audit/

@@ -16,5 +16,6 @@ COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --locked --no-install-project --no-cache
 ENV PATH="/app/.venv/bin:$PATH"
 COPY kb_mcp ./kb_mcp
-EXPOSE 8080
+COPY mcp_gateway ./mcp_gateway
+EXPOSE 8080 8090
 CMD ["python", "-m", "kb_mcp", "serve"]

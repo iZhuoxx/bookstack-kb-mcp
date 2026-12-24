@@ -1,0 +1,20 @@
+# MCP gateway policy. Copy to policy.yaml. No secrets here: agent keys are stored as SHA-256
+# (python -m mcp_gateway new-key prints a key and its hash) and downstream credentials come
+# from environment variables. The gateway reloads this file when it changes.
+
+servers:                                   # downstream MCP servers behind the gateway
+  kb:                                      # the server's name, also the prefix of its tools
+    url: http://kb-mcp:8080/mcp            # internal network only
+    credential: env:KB_MCP_KEY             # the gateway's own key at kb-mcp
+    forward_user_header: X-KB-User         # passes the employee on to kb-mcp's change log
+
+agents:                                    # one entry per agent key
+  in-house-ai:                             # company AI apps: every kb tool, read and write
+    key_sha256: "<sha256 of its key>"
+    tools: ["kb_*"]
+  tetra:                                   # read only
+    key_sha256: "<sha256 of its key>"
+    tools: [kb_search, kb_browse, kb_read_page, kb_view_image, kb_page_history]
+  nightly-report:                          # a scheduled job
+    key_sha256: "<sha256 of its key>"
+    tools: [kb_search, kb_read_page]

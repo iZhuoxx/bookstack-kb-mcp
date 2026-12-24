@@ -1,9 +1,10 @@
-# BookStack knowledge base MCP server
+# BookStack knowledge base MCP server and MCP gateway
 
-An MCP server that turns a BookStack wiki into a knowledge base any AI agent can use:
+An MCP server that turns a BookStack wiki into a knowledge base any AI agent can use, and a gateway that puts it, and later other company MCP servers, behind one endpoint:
 
 - **Read:** search with typed sub-queries (keyword, semantic and answer-shaped), page reading and images; agents cite each page by its BookStack url.
 - **Edit in conversation:** write tools carry MCP annotations (`readOnlyHint: false`, and `destructiveHint: true` on replace_page and undo_change), so the agent app asks the person before it calls one. Each write returns the diff it saved; every change is logged and can be undone.
+- **Gateway:** each agent has its own gateway key and sees only the tools on its list; calls are forwarded with the gateway's own credential and the employee's identity, and every call is written to an audit log.
 
 ## What's inside
 
@@ -22,13 +23,19 @@ kb_mcp/
   mdsource.py     Markdown-editor pages: the source with line numbers, text edits, the same safety rules, a line diff
   edits.py        edit tools: checks, revision check, write, change log with diff, undo, page history
 pyproject.toml, uv.lock     dependencies; uv.lock pins every version for local runs and the Docker image
-docker-compose.yml          production: kb-db + kb-mcp
+mcp_gateway/
+  policy.py       the policy file: downstream servers, agents, key hashes, tool lists; reloaded on change
+  server.py       the gateway: 401 on unknown keys, filtered tools/list, checked and forwarded tools/call, audit log
+config/gateway/policy.example.yaml   example policy
+docker-compose.yml          production: kb-db + kb-mcp + gateway
 docker-compose.testbed.yml  local testing: BookStack + MariaDB
 testbed/seed.py             fills the test BookStack with sample content, accounts, a restricted book and a webhook
+testbed/gateway_setup.py    makes three test agent keys and the gateway's policy.yaml for the testbed
 tests/e2e_test.py           end-to-end tests of the read tools (41 checks with --webhook)
 tests/edit_test.py          end-to-end tests of the edit tools (49 checks; creates its own pages and removes them)
 tests/writes_test.py        offline tests of the edit planner (137 checks; no BookStack needed)
 tests/scenarios_test.py     use cases for every write tool (134 checks; creates its own pages and removes them)
+tests/gateway_test.py       end-to-end tests of the gateway in front of kb-mcp (28 checks)
 ```
 
 ## MCP tools
@@ -119,11 +126,13 @@ docker compose -f docker-compose.yml -f docker-compose.testbed.yml up -d booksta
 #   in BookStack: avatar > My Account > Access & Security > API Tokens,
 #   and save it to config/.seed-admin-token.json: {"token_id": "...", "token_secret": "..."}
 uv run python testbed/seed.py # sample content, a Contractor account, a restricted book, tokens, webhook; writes config/keys.json
+uv run python testbed/gateway_setup.py   # three agent keys, config/gateway/policy.yaml, KB_MCP_KEY in .env
 docker compose -f docker-compose.yml -f docker-compose.testbed.yml up -d --build
 uv run python tests/writes_test.py          # offline, no BookStack needed
 uv run python tests/e2e_test.py --webhook
 uv run python tests/edit_test.py
 uv run python tests/scenarios_test.py
+uv run python tests/gateway_test.py
 ```
 
 To change a dependency, edit `pyproject.toml` (or run `uv add <package>`), then `uv lock` and commit both files.
@@ -131,25 +140,50 @@ To change a dependency, edit `pyproject.toml` (or run `uv add <package>`), then 
 ## Connect to your BookStack
 
 1. Create a `kb-indexer` account in BookStack whose role has only "view" permission and API access, and can see every book that should be searchable. Create its API token.
-2. Give every agent (or every user) its own BookStack account and token; permissions follow that account. `python -m kb_mcp new-key` generates an MCP key; put the key's sha256 and the token into `config/keys.json` (format in `keys.example.json`). For the edit tools, the account needs "edit" and "upload images" on the books it may change, but not "delete".
+2. Create a BookStack account and token for the gateway (and for any agent group that should see different books); permissions follow that account. `python -m kb_mcp new-key` generates a kb-mcp key; put the key's sha256 and the token into `config/keys.json` (format in `keys.example.json`) and the key itself into `.env` as `KB_MCP_KEY`. For the edit tools, the account needs "edit" and "upload images" on the books it may change, but not "delete".
    BookStack allows 180 API calls per account per minute by default (`API_REQUESTS_PER_MIN`, one site-wide setting). When many people share one AI account this runs out and the tools return bookstack_busy; raise it to fit the number of users before going live.
 3. In `.env`, set `BOOKSTACK_URL`, `BOOKSTACK_PUBLIC_URL`, and the embedding model (putting LiteLLM in front lets any vendor's models use the same OpenAI-compatible API). If BookStack sets `ALLOWED_IFRAME_SOURCES`, set the same value here.
 4. In BookStack Settings > Webhooks, add a webhook for All events pointing at `http://kb-mcp:8080/webhook?secret=<WEBHOOK_SECRET>`. kb-mcp publishes no port, so BookStack must reach it over Docker: if BookStack runs in Docker on the same host, attach its container to this project's network (`docker network connect <project>_default <bookstack container>`). If BookStack runs elsewhere, publish 8080 only on the internal interface and let only BookStack's address through the firewall.
-5. `docker compose up -d --build`, then `docker compose exec kb-mcp python -m kb_mcp reindex` to build the first index.
-6. Put Nginx (or another reverse proxy) in front for HTTPS, with `proxy_buffering off` so streamed responses aren't held back.
+5. Copy `config/gateway/policy.example.yaml` to `config/gateway/policy.yaml` and fill in one key hash per agent (see MCP gateway below).
+6. `docker compose up -d --build`, then `docker compose exec kb-mcp python -m kb_mcp reindex` to build the first index.
+7. Put Nginx (or another reverse proxy) in front for HTTPS and proxy only `/mcp` to the gateway on `127.0.0.1:8090`, with `proxy_buffering off` so streamed responses aren't held back.
 
 Use `docker-compose.yml` alone in production, without the testbed file.
 
-## Connecting an agent
+## MCP gateway
 
-Streamable HTTP at `https://<your-host>/mcp` with the header `Authorization: Bearer <MCP key>`.
+Agents connect only to the gateway; kb-mcp (and later other company MCP servers) sit on the internal network behind it. The gateway is a small service on the official MCP SDK: an MCP server to the agents and an MCP client to each downstream server. It holds no app logic.
+
+- **Keys:** each agent sends `Authorization: Bearer <its gateway key>`. Keys are stored only as SHA-256 in the policy file and compared in constant time; an unknown key gets HTTP 401.
+- **tools/list:** the union of the downstream servers' tools, each named `<server>_<tool>` (letters, digits and underscores; a tool that already starts with the prefix keeps its name, so kb-mcp's `read_page` is `kb_read_page` and `kb_search` stays `kb_search`), filtered to the agent's list, in a fixed order, marked `cacheScope: "private"`. Descriptions, schemas and annotations pass through unchanged.
+- **tools/call:** checked against the agent's list again; a tool the agent may not use gets exactly the answer an unknown tool gets (error -32602, `Unknown tool: <name>`). Allowed calls go to the downstream server with the gateway's own credential for it, and the employee from the agent's `X-KB-User` header in the server's user header (if the agent sends none, `agent:<agent name>`). Results pass through unchanged.
+- **Audit:** one JSON line per call, on stdout and in `GATEWAY_AUDIT_FILE`: time, agent, employee, tool, server, decision (allowed, denied, unknown), outcome (ok, tool_error, protocol_error, unavailable), latency and a SHA-256 of the arguments (the arguments themselves are not logged).
+- **Policy file** (`config/gateway/policy.yaml`, format in `policy.example.yaml`): the downstream servers (`url`, `credential: env:VARIABLE`, `forward_user_header`) and the agents (`key_sha256`, `tools` as names or patterns such as `kb_*`). It holds no secrets, so it can live in Git. The gateway checks it every second and reloads it when it changes; a file that does not parse is logged and the last good policy stays in force. A new downstream tool stays hidden until a list names it or a pattern matches it.
+
+New agent key: `docker compose exec gateway python -m mcp_gateway new-key` prints a key and its hash; put the hash and the agent's tools into policy.yaml and give the key to the agent. The gateway's own key at kb-mcp is an ordinary kb-mcp key (`python -m kb_mcp new-key`, sha256 into `config/keys.json`, the key itself in `.env` as `KB_MCP_KEY`); its BookStack account decides what every agent behind the gateway can see and change, so agents that should see different books need their own kb-mcp key and server entry.
+
+Deployment: `docker compose up -d --build` starts the gateway on `127.0.0.1:8090`. Put Nginx in front for TLS and proxy only `/mcp` to it, with `proxy_buffering off`. kb-mcp publishes no port. Keep the gateway on the company network; the parent company connects over VPN.
+
+Try it on the testbed (after the steps in "Run it locally"):
 
 ```bash
-claude mcp add --transport http bookstack-kb https://kb.example.internal/mcp \
-  --header "Authorization: Bearer kb_xxx"
+curl -s http://localhost:8090/healthz
+jq -r '."in-house-ai"' config/dev-gateway-keys.json      # the in-house AI's key; tetra and nightly-report have their own
+claude mcp add --transport http company-kb http://localhost:8090/mcp \
+  --header "Authorization: Bearer <in-house-ai key>" --header "X-KB-User: you@example.com"
+docker compose exec gateway tail -f /audit/gateway-audit.jsonl
 ```
 
-To try editing in Claude Code, connect and say "change the maximum shelve time on page 9 to 4 hours". The AI calls read_page, then edit_page; Claude Code asks before it runs edit_page (it is not marked read-only), and the result shows the diff that was saved. "Undo that change" calls undo_change. To record who asked, add `--header "X-KB-User: your-email"`.
+## Connecting an agent
+
+Through the gateway: Streamable HTTP at `https://<your-host>/mcp` with the header `Authorization: Bearer <gateway key>`, and `X-KB-User: <employee email>` from apps that know who is chatting. kb-mcp itself takes `Authorization: Bearer <MCP key>` on the internal network.
+
+```bash
+claude mcp add --transport http company-kb https://mcp.example.internal/mcp \
+  --header "Authorization: Bearer gw_xxx"
+```
+
+To try editing in Claude Code, connect with the in-house AI key and say "change the maximum shelve time on page 9 to 4 hours". The AI calls kb_read_page, then kb_edit_page; Claude Code asks before it runs kb_edit_page (it is not marked read-only), and the result shows the diff that was saved. "Undo that change" calls kb_undo_change. To record who asked, add `--header "X-KB-User: your-email"`.
 
 Other clients (Cursor, the OpenAI Agents SDK, LangChain's MCP adapters, your own code) use the same URL and headers; plain JSON-RPC over HTTP works too.
 
@@ -160,6 +194,7 @@ uv run python tests/e2e_test.py --webhook                 # 41 passed
 uv run python tests/edit_test.py                          # 49 passed
 uv run python tests/writes_test.py                        # 137 passed
 uv run python tests/scenarios_test.py                     # 134 passed
+uv run python tests/gateway_test.py                       # 28 passed
 ```
 
 Planner (writes_test.py, offline): unsafe content refused on every path; str_replace inside a block, across a Markdown and an HTML block, and across a list and the next paragraph, rebuilding only the blocks it reaches; joining blocks across the blank line; inserting a new block between blank lines; headings keep their link target and colour, paragraphs keep `target="_blank"`, `<u>`, `<mark>`, `<sub>` and `<sup>`; text next to an inline video is editable and the video goes back as stored; a lone iframe keeps its wrapper and anchor; diagrams, objects and includes moved and removed (listed under "Removes:"), copies and made-up tokens refused, cuts into a token refused; includes of invisible pages and of the page itself refused; unbalanced HTML refused; replace_page with the text as read changes nothing, rebuilds only changed blocks, keeps an HTML block sent back as read and lists what it removes; Markdown-editor pages edited on their source with the same checks.
@@ -184,6 +219,8 @@ Read tools (e2e_test.py, 41 checks with --webhook):
 - view_image returns a downscaled PNG; an unknown image returns unknown_image.
 - Webhook: an edit in BookStack reaches the index within 0.5 seconds.
 
+Gateway (gateway_test.py, 28 checks): no key, an unknown key and kb-mcp's own key get HTTP 401; the in-house AI sees all ten kb tools with a single prefix, unchanged descriptions, schemas and annotations, in a fixed order, marked cacheScope private; Tetra sees the five read tools and no write tool; nightly-report sees two; a denied tool and an unknown tool get the same -32602 "Unknown tool" error and nothing is written; Tetra searches and reads through the gateway; a kb-mcp tool error passes through as a tool result; the in-house AI edits a page and gets the diff back; X-KB-User reaches kb-mcp's change log, and without it the log names the agent; the audit log records the denied call, the allowed call (with agent, employee, latency and an argument hash, not the arguments) and a tool error; a tool added to the policy shows up without a restart, a broken policy file is ignored, and the restored file applies again.
+
 ## Known limitations
 
 - The `hash` embedder is a character hash for offline tests and has no semantic ability. Use a real embedding model in production.
@@ -192,3 +229,6 @@ Read tools (e2e_test.py, 41 checks with --webhook):
 - Whether an account may edit is only known at the write step (the BookStack API can't check permissions in advance); the tool then returns not_permitted after the person already agreed in the agent app.
 - Creating a page with images makes two revisions (create the page, then upload the images and fill in their addresses).
 - upload_image keeps staged images in the server's memory for one hour; a multi-replica deployment needs shared storage.
+- The gateway opens a new session to the downstream server for every call (one extra initialize round trip on the internal network); a session pool can come later if latency matters.
+- Phase 1 trusts the agent's `X-KB-User` header for the employee's name; it is used for the change log only, never for permissions. Entra ID OAuth, which would prove who the employee is, is a later phase.
+- The audit file is not rotated; ship it to the log collector or rotate it outside the gateway.
